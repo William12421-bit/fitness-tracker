@@ -326,3 +326,23 @@ main { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
   .ex-table td:nth-child(2), .ex-table td:nth-child(3) { width: 48px; }
   .ex-table td:nth-child(4) { width: 64px; }
 }
+
+/* ================= Today dashboard ================= */
+.dash-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.dash-grid .card { margin-bottom: 0; }
+.dash-wide { grid-column: 1 / -1; }
+.dash-actions { display: flex; align-items: center; gap: 10px; }
+.small-btn { padding: 5px 11px; font-size: 0.85rem; border-radius: 7px; }
+.dash-big { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.dash-note { font-size: 0.82rem; color: var(--muted); margin-top: 8px; }
+.dash-list .entry { padding: 8px 0; }
+#page-today .macro { margin-bottom: 10px; }
+@media (max-width: 560px) {
+  .dash-grid { grid-template-columns: 1fr; gap: 12px; }
+}
+/* Five tabs on a narrow phone: tighten them, and scroll sideways rather than widen the page */
+@media (max-width: 560px) {
+  .tabs { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab { flex: 1 0 auto; padding: 6px 7px; font-size: 0.8rem; }
+}

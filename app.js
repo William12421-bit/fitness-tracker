@@ -357,7 +357,7 @@ const shortDate = (key, withYear = false) =>
 // Page switching
 // ======================================================================
 function showPage(page) {
-  if (!["nutrition", "workouts", "steps", "weight"].includes(page)) page = "nutrition";
+  if (!["today", "nutrition", "workouts", "steps", "weight"].includes(page)) page = "today";
   currentPage = page;
   $$(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.page === page)));
   $$(".page").forEach((p) => { p.hidden = p.id !== `page-${page}`; });
@@ -373,11 +373,124 @@ function render() {
   $$(".eunit").forEach((el) => (el.textContent = eUnit()));
   $("#dayName").textContent = prettyDay(currentDate);
   $("#goToday").hidden = currentDate === todayKey();
+  if (currentPage === "today") renderToday();
   if (currentPage === "nutrition") renderNutrition();
   if (currentPage === "workouts") renderWorkouts();
   if (currentPage === "steps") renderSteps();
   if (currentPage === "weight") renderWeight();
 }
+
+// ======================================================================
+// TODAY (dashboard)
+// ======================================================================
+function progressBar(label, pct, color, over = false) {
+  return `<div class="bar" role="progressbar" aria-label="${label}" aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100">
+    <div class="fill" style="width:${Math.min(Math.max(pct, 0), 100)}%; background-color:${over ? "var(--over)" : color}"></div>
+  </div>`;
+}
+
+function workoutLine(w) {
+  const parts = [];
+  if (w.kind === "cardio" && w.distanceKm) parts.push(`${fmt(kmToDisp(w.distanceKm), 2)} ${dUnit()}`);
+  if (w.durationSec) parts.push(w.kind === "cardio" ? fmtDuration(w.durationSec) : fmtMinutes(w.durationSec));
+  if (w.kind === "cardio") { const p = paceText(w.distanceKm, w.durationSec); if (p) parts.push(p.split(" · ")[0]); }
+  if (w.kind === "strength" && w.exercises?.length) parts.push(`${w.exercises.length} exercise${w.exercises.length === 1 ? "" : "s"}`);
+  if (w.caloriesBurned) parts.push(`${fmt(w.caloriesBurned, 0)} kcal`);
+  return parts.join(" · ");
+}
+
+function renderToday() {
+  const day = currentDate;
+
+  // ---- Macros ----
+  const meals = mealsFor(day);
+  const t = macroTotals(meals);
+  $("#dashMacros").innerHTML = macroBarsHtml(t);
+  $("#dashMealsNote").textContent = meals.length
+    ? `${meals.length} meal${meals.length === 1 ? "" : "s"} & snacks logged`
+    : "No meals logged yet";
+
+  // ---- Steps ----
+  const goal = Number(state.prefs.stepGoal) || 0;
+  const steps = state.steps[day];
+  const sPct = goal ? ((steps || 0) / goal) * 100 : 0;
+  $("#dashSteps").innerHTML = `
+    <div class="dash-big"><span class="big-num">${steps != null ? fmtInt(steps) : "—"}</span>
+      <span class="muted">${goal ? `/ ${fmtInt(goal)} steps` : "steps"}</span></div>
+    ${goal ? progressBar("Steps", sPct, "var(--accent)") : ""}
+    <div class="dash-note">${steps == null ? "Not logged yet"
+      : !goal ? "No daily goal set"
+      : steps >= goal ? `Goal reached · ${Math.round(sPct)}%`
+      : `${fmtInt(goal - steps)} to go · ${Math.round(sPct)}%`}</div>`;
+
+  // ---- Weight ----
+  const u = wUnit();
+  const all = sortedWeights();
+  const todays = state.weights[day];
+  const latest = [...all].reverse().find((p) => p.date <= day);
+  const goalKg = state.prefs.goalWeightKg;
+  let wHtml;
+  if (!latest) {
+    wHtml = `<div class="dash-big"><span class="big-num">—</span></div><div class="dash-note">No weigh-ins yet</div>`;
+  } else {
+    const cur = kgToDisp(latest.kg);
+    const prev = [...all].reverse().find((p) => p.date < latest.date);
+    const delta = prev ? cur - kgToDisp(prev.kg) : null;
+    const when = todays != null ? "Weighed in this day" : `Last weigh-in: ${shortDate(latest.date)}`;
+    let goalLine = "";
+    if (goalKg) {
+      const g = kgToDisp(goalKg);
+      const start = kgToDisp(all[0].kg);
+      const toGo = cur - g;
+      const pct = Math.abs(start - g) < 0.05 ? (Math.abs(toGo) < 0.05 ? 100 : 0) : ((start - cur) / (start - g)) * 100;
+      goalLine = `${progressBar("Progress to goal weight", pct, "var(--c-carbs)")}
+        <div class="dash-note">${Math.abs(toGo) < 0.05 ? "Goal reached!"
+          : `${fmt(Math.abs(toGo))} ${u} to ${toGo > 0 ? "lose" : "gain"} to reach ${fmt(g)} ${u} · ${Math.round(Math.max(0, Math.min(pct, 100)))}% of the way`}</div>`;
+    }
+    wHtml = `
+      <div class="dash-big"><span class="big-num">${fmt(cur)}</span> <span class="muted">${u}</span>
+        ${delta != null && Math.abs(delta) >= 0.05 ? `<span class="muted small">${delta > 0 ? "+" : "−"}${fmt(Math.abs(delta))} since last</span>` : ""}</div>
+      <div class="dash-note">${when}</div>
+      ${goalLine || `<div class="dash-note">Set a goal weight in Settings to track progress.</div>`}`;
+  }
+  $("#dashWeight").innerHTML = wHtml;
+
+  // ---- Workouts ----
+  const ws = workoutsFor(day);
+  const totalSec = ws.reduce((a, w) => a + (w.durationSec || 0), 0);
+  const burn = ws.reduce((a, w) => a + (w.caloriesBurned || 0), 0);
+  $("#dashWorkouts").innerHTML = ws.length ? `
+    <ul class="list dash-list">${ws.map((w) => `
+      <li class="entry"><div>
+        <div class="title">${escapeHtml(workoutTitle(w))}<span class="tag">${WORKOUT_KINDS[w.kind]}</span></div>
+        ${workoutLine(w) ? `<div class="detail">${workoutLine(w)}</div>` : ""}
+        ${w.kind === "strength" && w.muscles?.length ? `<div class="chips">${w.muscles.map((m) => `<span class="chip">${escapeHtml(m)}</span>`).join("")}</div>` : ""}
+      </div></li>`).join("")}
+    </ul>
+    <div class="dash-note">${ws.length} workout${ws.length === 1 ? "" : "s"} · ${fmtMinutes(totalSec)} active${burn ? ` · ${fmt(burn, 0)} kcal burned` : ""}</div>`
+    : `<div class="dash-note">No workouts logged yet</div>`;
+}
+
+// Dashboard buttons: quick-add and "view" links
+$("#page-today").addEventListener("click", (ev) => {
+  const b = ev.target.closest("[data-dash]");
+  if (!b) return;
+  switch (b.dataset.dash) {
+    case "add-meal": openMealDialog(null); break;
+    case "add-workout": openWorkoutDialog(null); break;
+    case "log-steps":
+      stepsForm.elements.date.value = currentDate;
+      showPage("steps");
+      stepsForm.elements.steps.focus();
+      break;
+    case "log-weight":
+      weightForm.elements.date.value = currentDate;
+      showPage("weight");
+      weightForm.elements.weight.focus();
+      break;
+    default: showPage(b.dataset.dash); // view a tab
+  }
+});
 
 // ======================================================================
 // NUTRITION
@@ -394,7 +507,14 @@ function renderNutrition() {
   const list = mealsFor(currentDate);
   const t = macroTotals(list);
 
-  $("#progress").innerHTML = MACROS.map((m) => {
+  $("#progress").innerHTML = macroBarsHtml(t);
+
+  $("#emptyMsg").hidden = list.length > 0;
+  $("#entries").innerHTML = mealListHtml(list);
+}
+
+function macroBarsHtml(t) {
+  return MACROS.map((m) => {
     const target = Number(state.targets[m.key]) || 0;
     const value = t[m.key];
     const pct = target > 0 ? (value / target) * 100 : 0;
@@ -413,9 +533,10 @@ function renderNutrition() {
         </div>
       </div>`;
   }).join("");
+}
 
-  $("#emptyMsg").hidden = list.length > 0;
-  $("#entries").innerHTML = list.map((e) => `
+function mealListHtml(list) {
+  return list.map((e) => `
     <li class="entry">
       <div>
         <div class="title">${escapeHtml(e.name)}<span class="tag">${escapeHtml(e.type)}</span></div>

@@ -41,6 +41,7 @@
   <header class="topbar">
     <h1>Fitness Tracker</h1>
     <nav class="tabs" role="tablist">
+      <button class="tab" role="tab" data-page="today">Today</button>
       <button class="tab" role="tab" data-page="nutrition">Nutrition</button>
       <button class="tab" role="tab" data-page="workouts">Workouts</button>
       <button class="tab" role="tab" data-page="steps">Steps</button>
@@ -65,6 +66,56 @@
       </div>
       <button id="nextDay" class="icon-btn" aria-label="Next day">›</button>
     </nav>
+
+    <!-- ================= TODAY (dashboard) ================= -->
+    <section class="page" id="page-today" hidden>
+      <div class="dash-grid">
+        <div class="card dash-card dash-wide">
+          <div class="card-head">
+            <h2>Macros</h2>
+            <div class="dash-actions">
+              <button class="link-btn" data-dash="nutrition">View</button>
+              <button class="primary small-btn" data-dash="add-meal">+ Meal</button>
+            </div>
+          </div>
+          <div id="dashMacros"></div>
+          <div class="dash-note" id="dashMealsNote"></div>
+        </div>
+
+        <div class="card dash-card">
+          <div class="card-head">
+            <h2>Steps</h2>
+            <div class="dash-actions">
+              <button class="link-btn" data-dash="steps">View</button>
+              <button class="primary small-btn" data-dash="log-steps">Log</button>
+            </div>
+          </div>
+          <div id="dashSteps"></div>
+        </div>
+
+        <div class="card dash-card">
+          <div class="card-head">
+            <h2>Weight</h2>
+            <div class="dash-actions">
+              <button class="link-btn" data-dash="weight">View</button>
+              <button class="primary small-btn" data-dash="log-weight">Log</button>
+            </div>
+          </div>
+          <div id="dashWeight"></div>
+        </div>
+
+        <div class="card dash-card dash-wide">
+          <div class="card-head">
+            <h2>Workouts</h2>
+            <div class="dash-actions">
+              <button class="link-btn" data-dash="workouts">View</button>
+              <button class="primary small-btn" data-dash="add-workout">+ Workout</button>
+            </div>
+          </div>
+          <div id="dashWorkouts"></div>
+        </div>
+      </div>
+    </section>
 
     <!-- ================= NUTRITION ================= -->
     <section class="page" id="page-nutrition">
