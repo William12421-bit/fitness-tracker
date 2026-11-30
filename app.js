@@ -28,7 +28,7 @@ const WORKOUT_KINDS = {
 const DEFAULT_TARGETS = { calories: 2200, protein: 150, fat: 70, carbs: 240 };
 const DEFAULT_PREFS = { weightUnit: "lb", distUnit: "mi", goalWeightKg: null, stepGoal: 10000 };
 const STORAGE_KEY = "macroTracker.v1";
-const APP_VERSION = "1.4"; // bump with each release (and CACHE in sw.js)
+const APP_VERSION = "1.5"; // bump with each release (and CACHE in sw.js)
 
 const KG_PER_LB = 0.45359237;
 const KM_PER_MI = 1.609344;
@@ -677,7 +677,8 @@ $("#entries").addEventListener("click", (ev) => {
 // ======================================================================
 // BARCODES & MY FOODS
 // ======================================================================
-// Foods are saved per barcode with per-serving macros. A meal made from a
+// Foods are saved with per-serving macros, keyed by barcode; foods added by
+// hand (no barcode) get a "custom-<id>" key in the same field and custom: true. A meal made from a
 // food keeps {barcode, servings} plus its own macro totals, so later edits to
 // the food never change meals you already logged.
 const ZXING_URL = "https://cdn.jsdelivr.net/npm/@zxing/browser@0.2.1/umd/zxing-browser.min.js";
@@ -708,6 +709,11 @@ function openIngredientDialog(index, link = null) {
   $("#ingSubmit").textContent = item ? "Save" : "Add";
   f.name.value = item?.name || "";
   for (const m of MACROS) f[m.key].value = item ? item[m.key] : "";
+  f.saveFood.checked = true;
+  f.ingServing.value = "";
+  $("#foodNames").innerHTML = Object.values(state.foods)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((x) => `<option value="${escapeHtml(x.name)}"></option>`).join("");
   showLinkedFood();
   if (link) { f.name.value = state.foods[link.barcode]?.name || f.name.value; applyServings(); }
   ingDialog.showModal();
@@ -719,6 +725,7 @@ function showLinkedFood() {
   const food = ingCtx?.food && state.foods[ingCtx.food.barcode];
   $("#linkedFood").hidden = !food;
   $("#ingScanBtn").hidden = !!food;
+  $("#ingSaveRow").hidden = !!food; // already in My foods
   if (!food) return;
   $("#linkedFoodName").textContent = food.name;
   $("#linkedFoodServing").textContent = food.servingLabel ? `per ${food.servingLabel}: ` : "per serving: ";
@@ -736,6 +743,18 @@ function applyServings() {
 }
 
 ingForm.elements.servings.addEventListener("input", applyServings);
+
+// Typing (or picking from the suggestions) the exact name of a saved food links it.
+ingForm.elements.name.addEventListener("input", () => {
+  if (!ingCtx || ingCtx.food) return;
+  const v = ingForm.elements.name.value.trim().toLowerCase();
+  const match = v && Object.values(state.foods).find((x) => x.name.trim().toLowerCase() === v);
+  if (!match) return;
+  ingCtx.food = { barcode: match.barcode, servings: 1 };
+  showLinkedFood();
+  applyServings();
+  if (!isTouch()) ingForm.elements.servings.select();
+});
 $("#unlinkFood").addEventListener("click", () => { ingCtx.food = null; showLinkedFood(); });
 $("#editLinkedFood").addEventListener("click", () => {
   const food = ingCtx?.food && state.foods[ingCtx.food.barcode];
@@ -768,6 +787,21 @@ ingForm.addEventListener("submit", () => {
     food: ingCtx.food ? { ...ingCtx.food } : null,
   };
   for (const m of MACROS) item[m.key] = Math.max(0, round1(Number(f[m.key].value) || 0));
+  if (!item.food && f.saveFood.checked) {
+    // Save to My foods: these values become 1 serving. Reuse a hand-added food
+    // with the same name (updating it) instead of creating duplicates.
+    const same = Object.values(state.foods).find((x) => x.custom && x.name.trim().toLowerCase() === item.name.toLowerCase());
+    const food = {
+      barcode: same?.barcode || `custom-${newId()}`,
+      custom: true,
+      name: item.name,
+      servingLabel: f.ingServing.value.trim() || same?.servingLabel || "",
+      updatedAt: Date.now(),
+    };
+    for (const m of MACROS) food[m.key] = item[m.key];
+    commit({ t: "food.put", food });
+    item.food = { barcode: food.barcode, servings: 1 };
+  }
   if (prev) mealItems[ingCtx.index] = item; else mealItems.push(item);
   ingCtx = null;
   renderMealItems();
@@ -873,7 +907,8 @@ function openFoodDialog(food, ctx) {
   foodDialogCtx = { ...ctx, barcode: food.barcode, touched: new Set() };
   const f = foodForm.elements;
   $("#foodTitle").textContent = ctx.isNew ? "New food" : "Edit food";
-  $("#foodBarcode").textContent = food.barcode;
+  $("#foodBarcode").textContent = food.custom ? "" : food.barcode;
+  $("#foodBarcodeRow").hidden = !!food.custom;
   f.name.value = food.name || "";
   f.servingLabel.value = food.servingLabel || "";
   for (const m of MACROS) f[m.key].value = food[m.key] ?? "";
@@ -997,13 +1032,13 @@ function renderMyFoods() {
   $("#myFoodsEmpty").hidden = foods.length > 0;
   $("#myFoodsEmpty").textContent = total
     ? "No saved foods match your search."
-    : "No saved foods yet. Scan a barcode when adding an ingredient to save one.";
+    : "No saved foods yet. Foods you scan or add as ingredients are saved here.";
   $("#myFoodsList").innerHTML = foods.map((x) => `
     <li class="entry">
       <div>
         <div class="title">${escapeHtml(x.name)}</div>
         <div class="detail">${x.servingLabel ? `${escapeHtml(x.servingLabel)} · ` : ""}<b>${fmt(x.calories)}</b> kcal · P ${fmt(x.protein)}g · F ${fmt(x.fat)}g · C ${fmt(x.carbs)}g</div>
-        <div class="detail barcode-num">${escapeHtml(x.barcode)}</div>
+        <div class="detail barcode-num">${x.custom ? "Added manually" : escapeHtml(x.barcode)}</div>
       </div>
       <div class="entry-actions">
         <button class="primary small-btn" data-food-log="${escapeHtml(x.barcode)}">${myFoodsPick ? "Add" : "Log"}</button>

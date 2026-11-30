@@ -341,12 +341,17 @@
           </span>
         </div>
       </div>
-      <label>Name<input name="name" type="text" required placeholder="e.g. Chicken breast"></label>
+      <label>Name<input name="name" type="text" required placeholder="e.g. Chicken breast" list="foodNames" autocomplete="off"></label>
+      <datalist id="foodNames"></datalist>
       <div class="grid-2">
         <label>Calories (kcal)<input name="calories" type="number" min="0" step="any" required></label>
         <label>Protein (g)<input name="protein" type="number" min="0" step="any"></label>
         <label>Fat (g)<input name="fat" type="number" min="0" step="any"></label>
         <label>Carbs (g)<input name="carbs" type="number" min="0" step="any"></label>
+      </div>
+      <div class="ing-save" id="ingSaveRow">
+        <label class="check"><input type="checkbox" name="saveFood" checked> Save to My foods</label>
+        <label><span>Serving size <span class="muted">(optional)</span></span><input name="ingServing" type="text" placeholder="e.g. 1 medium, 100 g"></label>
       </div>
       <div class="actions">
         <button type="button" class="secondary" data-close>Cancel</button>
@@ -376,7 +381,7 @@
   <dialog id="foodDialog">
     <form id="foodForm" method="dialog">
       <h2 id="foodTitle">New food</h2>
-      <p class="muted small">Barcode <span id="foodBarcode" class="barcode-num"></span></p>
+      <p class="muted small" id="foodBarcodeRow">Barcode <span id="foodBarcode" class="barcode-num"></span></p>
       <p class="food-lookup small" id="foodLookupMsg" role="status"></p>
       <label>Name<input name="name" type="text" required placeholder="e.g. Quest protein bar"></label>
       <label>Serving size<input name="servingLabel" type="text" placeholder="e.g. 1 bar (60 g)"></label>
