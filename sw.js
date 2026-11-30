@@ -4,7 +4,7 @@
 // in the app's own storage and syncs to the database.
 // Bump CACHE (and APP_VERSION in app.js) with each release.
 
-const CACHE = "fitness-tracker-v6";
+const CACHE = "fitness-tracker-v7";
 const APP_FILES = [
   "./",
   "index.html",

@@ -28,7 +28,7 @@ const WORKOUT_KINDS = {
 const DEFAULT_TARGETS = { calories: 2200, protein: 150, fat: 70, carbs: 240 };
 const DEFAULT_PREFS = { weightUnit: "lb", distUnit: "mi", goalWeightKg: null, stepGoal: 10000 };
 const STORAGE_KEY = "macroTracker.v1";
-const APP_VERSION = "1.6"; // bump with each release (and CACHE in sw.js)
+const APP_VERSION = "1.7"; // bump with each release (and CACHE in sw.js)
 
 const KG_PER_LB = 0.45359237;
 const KM_PER_MI = 1.609344;
