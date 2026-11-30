@@ -81,6 +81,7 @@
           </div>
           <div id="dashMacros"></div>
           <div class="dash-note" id="dashMealsNote"></div>
+          <ul class="list dash-list" id="dashPlanned"></ul>
         </div>
 
         <div class="card dash-card">
@@ -296,6 +297,14 @@
         </label>
       </div>
 
+      <div class="field status-field">
+        <div class="seg status-seg" role="radiogroup" aria-label="Status">
+          <label><input type="radio" name="status" value="eaten" checked> Eaten</label>
+          <label><input type="radio" name="status" value="planned"> Planned for later</label>
+        </div>
+        <label class="time-row" id="plannedTimeRow" hidden><span>Time <span class="muted">(optional)</span></span><input name="time" type="time"></label>
+      </div>
+
       <div class="field">
         <span class="field-label">Ingredients</span>
         <ul class="list ing-list" id="ingList"></ul>
@@ -318,7 +327,7 @@
       </div>
       <div class="actions">
         <button type="button" class="secondary" data-close>Cancel</button>
-        <button type="submit" class="primary">Save meal</button>
+        <button type="submit" class="primary" id="mealSubmit">Save meal</button>
       </div>
     </form>
   </dialog>

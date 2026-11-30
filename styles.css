@@ -401,3 +401,38 @@ dialog { overflow-x: hidden; }
 .ing-save { border-top: 1px solid var(--border); padding-top: 10px; margin-top: 2px; }
 dialog label.check { flex-direction: row; align-items: center; gap: 8px; font-size: 0.9rem; }
 dialog label.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+
+/* ================= Planned meals ================= */
+.bar { position: relative; }
+.fill-planned {
+  position: absolute; top: 0; bottom: 0; opacity: .35;
+  background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.55) 0 4px, transparent 4px 8px);
+}
+.planned-note { font-size: 0.78rem; color: var(--muted); margin-top: 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.planned-swatch { width: 18px; height: 8px; border-radius: 4px; background: var(--muted); opacity: .35; flex-shrink: 0; }
+.planned-warn { color: var(--over); }
+
+.list-heading {
+  font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
+  color: var(--muted); padding: 14px 0 4px; border-top: 1px solid var(--border);
+}
+.list-heading:first-child { border-top: none; padding-top: 4px; }
+.planned-row .title, .planned-row .macros, .planned-row .detail { opacity: .8; }
+.tag-planned { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--text); }
+.eat-btn {
+  border: 1px solid var(--c-carbs); color: var(--c-carbs); background: transparent;
+  border-radius: 8px; padding: 4px 10px; font-weight: 600; font-size: 0.82rem; white-space: nowrap;
+}
+.eat-btn:hover { background: color-mix(in srgb, var(--c-carbs) 12%, transparent); }
+
+.status-field { margin-bottom: 14px; }
+.status-seg { display: inline-flex; }
+dialog .status-seg label {
+  flex-direction: row; align-items: center; margin: 0; padding: 6px 12px; border-radius: 6px;
+  font-size: 0.85rem; font-weight: 600; color: var(--muted); cursor: pointer;
+}
+dialog .status-seg input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+dialog .status-seg label:has(input:checked) { background: var(--card); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+dialog .status-seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+dialog .time-row { margin: 10px 0 0; max-width: 220px; }
+.planned-warn { flex-basis: 100%; }

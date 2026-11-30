@@ -28,7 +28,7 @@ const WORKOUT_KINDS = {
 const DEFAULT_TARGETS = { calories: 2200, protein: 150, fat: 70, carbs: 240 };
 const DEFAULT_PREFS = { weightUnit: "lb", distUnit: "mi", goalWeightKg: null, stepGoal: 10000 };
 const STORAGE_KEY = "macroTracker.v1";
-const APP_VERSION = "1.5"; // bump with each release (and CACHE in sw.js)
+const APP_VERSION = "1.6"; // bump with each release (and CACHE in sw.js)
 
 const KG_PER_LB = 0.45359237;
 const KM_PER_MI = 1.609344;
@@ -408,11 +408,13 @@ function renderToday() {
 
   // ---- Macros ----
   const meals = mealsFor(day);
-  const t = macroTotals(meals);
-  $("#dashMacros").innerHTML = macroBarsHtml(t);
-  $("#dashMealsNote").textContent = meals.length
-    ? `${meals.length} meal${meals.length === 1 ? "" : "s"} & snacks logged`
-    : "No meals logged yet";
+  const eaten = meals.filter((e) => !e.planned);
+  const planned = sortPlanned(meals.filter((e) => e.planned));
+  $("#dashMacros").innerHTML = macroBarsHtml(macroTotals(eaten), macroTotals(planned));
+  $("#dashMealsNote").textContent = !meals.length ? "No meals logged yet"
+    : `${eaten.length} eaten${planned.length ? ` · ${planned.length} planned (${fmt(macroTotals(planned).calories, 0)} kcal)` : ""}`;
+  $("#dashPlanned").innerHTML = planned.length
+    ? `<li class="list-heading">Planned</li>` + planned.map(plannedRowHtml).join("") : "";
 
   // ---- Steps ----
   const goal = Number(state.prefs.stepGoal) || 0;
@@ -477,6 +479,8 @@ function renderToday() {
 
 // Dashboard buttons: quick-add and "view" links
 $("#page-today").addEventListener("click", (ev) => {
+  const eat = ev.target.closest("[data-eat]");
+  if (eat) { markEaten(eat.dataset.eat); return; }
   const b = ev.target.closest("[data-dash]");
   if (!b) return;
   switch (b.dataset.dash) {
@@ -510,19 +514,52 @@ function macroTotals(entries) {
 
 function renderNutrition() {
   const list = mealsFor(currentDate);
-  const t = macroTotals(list);
-
-  $("#progress").innerHTML = macroBarsHtml(t);
+  const eaten = list.filter((e) => !e.planned);
+  const planned = sortPlanned(list.filter((e) => e.planned));
+  $("#progress").innerHTML = macroBarsHtml(macroTotals(eaten), macroTotals(planned));
 
   $("#emptyMsg").hidden = list.length > 0;
-  $("#entries").innerHTML = mealListHtml(list);
+  $("#entries").innerHTML = mealListHtml(eaten) +
+    (planned.length ? `<li class="list-heading">Planned for later</li>` + mealListHtml(planned) : "");
 }
 
-function macroBarsHtml(t) {
-  return MACROS.map((m) => {
+// ---- Planned meals ----
+// A meal with planned: true is scheduled for later (optional time "HH:MM").
+// It doesn't count toward the day's totals until it's checked off as eaten.
+const fmtTime = (hhmm) => {
+  if (!hhmm) return "";
+  const [h, m] = hhmm.split(":").map(Number);
+  return new Date(2000, 0, 1, h, m).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+};
+const sortPlanned = (list) => [...list].sort((a, b) => (a.time || "99:99").localeCompare(b.time || "99:99"));
+
+function plannedRowHtml(e) {
+  return `
+    <li class="entry planned-row">
+      <div>
+        <div class="title">${escapeHtml(e.name)}<span class="tag tag-planned">${escapeHtml(e.type)}${e.time ? ` · ${fmtTime(e.time)}` : ""}</span></div>
+        <div class="detail"><b>${fmt(e.calories)}</b> kcal · P ${fmt(e.protein)}g · F ${fmt(e.fat)}g · C ${fmt(e.carbs)}g</div>
+      </div>
+      <div class="entry-actions">
+        <button class="eat-btn" data-eat="${e.id}" aria-label="Mark ${escapeHtml(e.name)} as eaten">✓ Eaten</button>
+      </div>
+    </li>`;
+}
+
+function markEaten(id) {
+  const entry = mealsFor(currentDate).find((e) => e.id === id);
+  if (!entry) return;
+  commit({ t: "meal.put", date: currentDate, entry: { ...entry, planned: false, eatenAt: Date.now() } });
+  render();
+}
+
+function macroBarsHtml(t, plannedT = null) {
+  const bars = MACROS.map((m) => {
     const target = Number(state.targets[m.key]) || 0;
     const value = t[m.key];
+    const plan = plannedT ? plannedT[m.key] : 0;
     const pct = target > 0 ? (value / target) * 100 : 0;
+    const planPct = target > 0 ? Math.max(0, Math.min((plan / target) * 100, 100 - Math.min(pct, 100))) : 0;
     const over = target > 0 && value > target;
     const remaining = target - value;
     const note = target === 0 ? "" : over ? ` · ${fmt(-remaining)} over` : ` · ${fmt(remaining)} left`;
@@ -535,16 +572,22 @@ function macroBarsHtml(t) {
         <div class="bar" role="progressbar" aria-label="${m.label}"
              aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100">
           <div class="fill" style="width:${Math.min(pct, 100)}%; background-color:${over ? "var(--over)" : m.color}"></div>
+          ${planPct > 0 ? `<div class="fill-planned" style="left:${Math.min(pct, 100)}%; width:${planPct}%; background-color:${m.color}"></div>` : ""}
         </div>
       </div>`;
   }).join("");
+  if (!plannedT || !plannedT.calories && !plannedT.protein && !plannedT.fat && !plannedT.carbs) return bars;
+  const after = MACROS.filter((m) => (Number(state.targets[m.key]) || 0) > 0 && t[m.key] + plannedT[m.key] > state.targets[m.key]).map((m) => m.label.toLowerCase());
+  return bars + `<div class="planned-note"><span class="planned-swatch" aria-hidden="true"></span>
+    Lighter = planned: ${fmt(plannedT.calories, 0)} kcal · P ${fmt(plannedT.protein)}g · F ${fmt(plannedT.fat)}g · C ${fmt(plannedT.carbs)}g${
+    after.length ? `<span class="planned-warn">Eating everything planned would put you over on ${after.join(", ")}.</span>` : ""}</div>`;
 }
 
 function mealListHtml(list) {
   return list.map((e) => `
-    <li class="entry">
+    <li class="entry${e.planned ? " planned-row" : ""}">
       <div>
-        <div class="title">${escapeHtml(e.name)}<span class="tag">${escapeHtml(e.type)}</span></div>
+        <div class="title">${escapeHtml(e.name)}<span class="tag${e.planned ? " tag-planned" : ""}">${escapeHtml(e.type)}${e.planned && e.time ? ` · ${fmtTime(e.time)}` : ""}</span></div>
         ${e.items?.length ? `<div class="detail ing-summary">${e.items.map((i) =>
           escapeHtml(i.name) + (i.food ? ` ×${fmt(i.food.servings, 2)}` : "")).join(", ")}</div>` : ""}
         <div class="macros">
@@ -555,6 +598,7 @@ function mealListHtml(list) {
         </div>
       </div>
       <div class="entry-actions">
+        ${e.planned ? `<button class="eat-btn" data-eat="${e.id}" aria-label="Mark ${escapeHtml(e.name)} as eaten">✓ Eaten</button>` : ""}
         <button class="icon-btn small" data-edit="${e.id}" title="Edit" aria-label="Edit">✎</button>
         <button class="icon-btn small" data-delete="${e.id}" title="Delete" aria-label="Delete">✕</button>
       </div>
@@ -580,6 +624,10 @@ function openMealDialog(entry, opts = {}) {
   const f = entryForm.elements;
   f.name.value = entry ? entry.name : "";
   f.type.value = entry ? entry.type : guessMealType();
+  const plannedDefault = entry ? !!entry.planned : (opts.planned ?? currentDate > todayKey());
+  f.status.value = plannedDefault ? "planned" : "eaten";
+  f.time.value = entry?.time || "";
+  updateStatusUI();
   for (const m of MACROS) f[m.key].value = entry ? entry[m.key] : 0;
   if (entry?.items?.length) mealItems = clone(entry.items);
   else if (entry?.food) {
@@ -595,6 +643,13 @@ function openMealDialog(entry, opts = {}) {
 }
 
 $("#addEntry").addEventListener("click", () => openMealDialog(null));
+
+function updateStatusUI() {
+  const planned = entryForm.elements.status.value === "planned";
+  $("#plannedTimeRow").hidden = !planned;
+  $("#mealSubmit").textContent = planned ? "Save planned meal" : "Save meal";
+}
+entryForm.addEventListener("change", (ev) => { if (ev.target.name === "status") updateStatusUI(); });
 
 // ---- Ingredients in the open meal form ----
 let mealItems = [];
@@ -646,6 +701,8 @@ $("#ingFromFoods").addEventListener("click", () => openMyFoods(true));
 entryForm.addEventListener("submit", () => {
   const f = entryForm.elements;
   const data = { name: f.name.value.trim() || mealAutoName() || "Untitled", type: f.type.value };
+  data.planned = f.status.value === "planned";
+  data.time = data.planned ? (f.time.value || null) : null;
   if (mealItems.length) {
     data.items = clone(mealItems);
     for (const m of MACROS) data[m.key] = round1(mealItems.reduce((a, i) => a + (Number(i[m.key]) || 0), 0));
@@ -660,6 +717,8 @@ entryForm.addEventListener("submit", () => {
 });
 
 $("#entries").addEventListener("click", (ev) => {
+  const eat = ev.target.closest("[data-eat]");
+  if (eat) { markEaten(eat.dataset.eat); return; }
   const editBtn = ev.target.closest("[data-edit]");
   const delBtn = ev.target.closest("[data-delete]");
   const list = mealsFor(currentDate);
