@@ -28,7 +28,7 @@ const WORKOUT_KINDS = {
 const DEFAULT_TARGETS = { calories: 2200, protein: 150, fat: 70, carbs: 240 };
 const DEFAULT_PREFS = { weightUnit: "lb", distUnit: "mi", goalWeightKg: null, stepGoal: 10000 };
 const STORAGE_KEY = "macroTracker.v1";
-const APP_VERSION = "1.2"; // bump with each release (and CACHE in sw.js)
+const APP_VERSION = "1.3"; // bump with each release (and CACHE in sw.js)
 
 const KG_PER_LB = 0.45359237;
 const KM_PER_MI = 1.609344;
@@ -53,6 +53,7 @@ function normalizeState(raw) {
     workouts: raw.workouts || {},  // date -> [workouts]
     weights: raw.weights || {},    // date -> kg
     steps: raw.steps || {},        // date -> step count
+    foods: raw.foods || {},        // barcode -> saved food (per-serving macros)
   };
 }
 const clone = (o) => JSON.parse(JSON.stringify(o));
@@ -85,6 +86,8 @@ function applyOp(s, op) {
     case "weight.del":  delete s.weights[op.date]; break;
     case "steps.set":   s.steps[op.date] = op.steps; break;
     case "steps.del":   delete s.steps[op.date]; break;
+    case "food.put":    s.foods[op.food.barcode] = op.food; break;
+    case "food.del":    delete s.foods[op.barcode]; break;
     case "settings":
       Object.assign(s.targets, op.targets || {});
       Object.assign(s.prefs, op.prefs || {});
@@ -478,6 +481,7 @@ $("#page-today").addEventListener("click", (ev) => {
   if (!b) return;
   switch (b.dataset.dash) {
     case "add-meal": openMealDialog(null); break;
+    case "scan-meal": openMealDialog(null, { scan: true }); break;
     case "add-workout": openWorkoutDialog(null); break;
     case "log-steps":
       stepsForm.elements.date.value = currentDate;
@@ -568,15 +572,19 @@ function guessMealType() {
   return "Snack";
 }
 
-function openMealDialog(entry) {
+function openMealDialog(entry, opts = {}) {
   editingMealId = entry ? entry.id : null;
   $("#entryTitle").textContent = entry ? "Edit meal or snack" : "Add meal or snack";
   const f = entryForm.elements;
   f.name.value = entry ? entry.name : "";
   f.type.value = entry ? entry.type : guessMealType();
   for (const m of MACROS) f[m.key].value = entry ? entry[m.key] : 0;
+  mealFood = entry?.food && state.foods[entry.food.barcode] ? { ...entry.food } : null;
+  showLinkedFood(false);
   entryDialog.showModal();
-  f.name.focus();
+  if (opts.food) linkFoodToMeal(opts.food);
+  else if (!opts.scan && !isTouch()) f.name.focus();
+  if (opts.scan) startMealScan();
 }
 
 $("#addEntry").addEventListener("click", () => openMealDialog(null));
@@ -585,6 +593,7 @@ entryForm.addEventListener("submit", () => {
   const f = entryForm.elements;
   const data = { name: f.name.value.trim() || "Untitled", type: f.type.value };
   for (const m of MACROS) data[m.key] = Math.max(0, Number(f[m.key].value) || 0);
+  data.food = mealFood ? { barcode: mealFood.barcode, servings: mealFood.servings } : null;
   const existing = editingMealId && mealsFor(currentDate).find((e) => e.id === editingMealId);
   commit({ t: "meal.put", date: currentDate, entry: existing ? { ...existing, ...data } : { id: newId(), ...data } });
   render();
@@ -603,6 +612,324 @@ $("#entries").addEventListener("click", (ev) => {
       render();
     }
   }
+});
+
+// ======================================================================
+// BARCODES & MY FOODS
+// ======================================================================
+// Foods are saved per barcode with per-serving macros. A meal made from a
+// food keeps {barcode, servings} plus its own macro totals, so later edits to
+// the food never change meals you already logged.
+const ZXING_URL = "https://cdn.jsdelivr.net/npm/@zxing/browser@0.2.1/umd/zxing-browser.min.js";
+const isTouch = () => matchMedia("(pointer: coarse)").matches;
+let mealFood = null; // { barcode, servings } linked to the open meal form
+
+// Store barcodes in one form: digits only, 12-digit UPC-A as 13-digit EAN.
+function normalizeBarcode(raw) {
+  const d = String(raw || "").replace(/\D/g, "");
+  if (d.length < 6 || d.length > 14) return null;
+  return d.length === 12 ? "0" + d : d;
+}
+const round1 = (n) => Math.round(n * 10) / 10;
+
+// ---- Meal form <-> food ----
+function showLinkedFood(focusServings) {
+  const box = $("#linkedFood");
+  const food = mealFood && state.foods[mealFood.barcode];
+  box.hidden = !food;
+  if (!food) return;
+  $("#linkedFoodName").textContent = food.name;
+  $("#linkedFoodServing").textContent = food.servingLabel ? `per ${food.servingLabel}: ` : "per serving: ";
+  $("#linkedFoodMacros").textContent =
+    `${fmt(food.calories)} kcal · P ${fmt(food.protein)}g · F ${fmt(food.fat)}g · C ${fmt(food.carbs)}g`;
+  entryForm.elements.servings.value = mealFood.servings;
+  if (focusServings && !isTouch()) entryForm.elements.servings.select();
+}
+
+function applyServings() {
+  const food = mealFood && state.foods[mealFood.barcode];
+  if (!food) return;
+  const n = Math.max(0, Number(entryForm.elements.servings.value) || 0);
+  mealFood.servings = n;
+  for (const m of MACROS) entryForm.elements[m.key].value = round1((Number(food[m.key]) || 0) * n);
+}
+
+function linkFoodToMeal(barcode) {
+  const food = state.foods[barcode];
+  if (!food) return;
+  mealFood = { barcode, servings: 1 };
+  entryForm.elements.name.value = food.name;
+  showLinkedFood(true);
+  applyServings();
+}
+
+entryForm.elements.servings.addEventListener("input", applyServings);
+$("#unlinkFood").addEventListener("click", () => { mealFood = null; showLinkedFood(false); });
+$("#editLinkedFood").addEventListener("click", () => {
+  const food = mealFood && state.foods[mealFood.barcode];
+  if (food) openFoodDialog(food, { isNew: false, onSave: () => { showLinkedFood(false); applyServings(); } });
+});
+$("#scanBtn").addEventListener("click", startMealScan);
+
+function startMealScan() {
+  openScanner((code) => {
+    if (state.foods[code]) linkFoodToMeal(code);
+    else openFoodDialog({ barcode: code }, { isNew: true, onSave: (food) => linkFoodToMeal(food.barcode) });
+  });
+}
+
+// ---- Scanner ----
+const scanDialog = $("#scanDialog");
+let scanControls = null;
+let onScanned = null;
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = src;
+    el.onload = resolve;
+    el.onerror = () => reject(new Error("load failed"));
+    document.head.appendChild(el);
+  });
+}
+
+function setScanMsg(text, bad = false) {
+  const m = $("#scanMsg");
+  m.textContent = text;
+  m.classList.toggle("bad", bad);
+}
+
+function stopScanner() {
+  try { scanControls?.stop(); } catch { /* already stopped */ }
+  scanControls = null;
+}
+
+function finishScan(code) {
+  stopScanner();
+  if (scanDialog.open) scanDialog.close();
+  navigator.vibrate?.(60);
+  const cb = onScanned;
+  onScanned = null;
+  cb?.(code);
+}
+
+async function openScanner(cb) {
+  onScanned = cb;
+  $("#manualCodeForm").elements.code.value = "";
+  setScanMsg("Starting camera…");
+  scanDialog.showModal();
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setScanMsg("This device or browser can't use the camera here. Type the barcode number below.", true);
+    return;
+  }
+  try {
+    if (!window.ZXingBrowser) await loadScript(ZXING_URL);
+  } catch {
+    setScanMsg("Couldn't load the scanner (are you offline?). Type the barcode number below.", true);
+    return;
+  }
+  if (!scanDialog.open) return; // cancelled while loading
+  try {
+    const reader = new window.ZXingBrowser.BrowserMultiFormatOneDReader();
+    scanControls = await reader.decodeFromConstraints(
+      { video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+      $("#scanVideo"),
+      (result) => {
+        if (!result || !scanControls) return;
+        const code = normalizeBarcode(result.getText());
+        if (code) finishScan(code);
+      }
+    );
+    if (!scanDialog.open) { stopScanner(); return; }
+    setScanMsg("Point the camera at the barcode and hold steady.");
+  } catch (err) {
+    const name = err?.name || "";
+    setScanMsg(
+      name === "NotAllowedError" ? "Camera access was blocked. Allow camera access for this app (on iPhone: Settings → Safari → Camera), or type the number below."
+      : name === "NotFoundError" || name === "OverconstrainedError" ? "No camera found on this device. Type the barcode number below."
+      : name === "NotReadableError" ? "The camera is being used by another app. Close it and try again, or type the number below."
+      : "Couldn't start the camera. Type the barcode number below.", true);
+  }
+}
+
+scanDialog.addEventListener("close", stopScanner);
+$("#scanCancel").addEventListener("click", () => { onScanned = null; scanDialog.close(); });
+$("#manualCodeForm").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const code = normalizeBarcode(ev.target.elements.code.value);
+  if (!code) { setScanMsg("That doesn't look like a barcode number (6–14 digits).", true); return; }
+  finishScan(code);
+});
+
+// ---- Food dialog (new / edit) ----
+const foodDialog = $("#foodDialog");
+const foodForm = $("#foodForm");
+let foodDialogCtx = null;
+
+function openFoodDialog(food, ctx) {
+  foodDialogCtx = { ...ctx, barcode: food.barcode, touched: new Set() };
+  const f = foodForm.elements;
+  $("#foodTitle").textContent = ctx.isNew ? "New food" : "Edit food";
+  $("#foodBarcode").textContent = food.barcode;
+  f.name.value = food.name || "";
+  f.servingLabel.value = food.servingLabel || "";
+  for (const m of MACROS) f[m.key].value = food[m.key] ?? "";
+  $("#foodLookupMsg").textContent = "";
+  $("#foodLookupMsg").className = "food-lookup small";
+  foodDialog.showModal();
+  if (ctx.isNew) lookupOpenFoodFacts(food.barcode);
+  else if (!isTouch()) f.name.focus();
+}
+
+// Fields the person has typed in are never overwritten by the lookup.
+foodForm.addEventListener("input", (ev) => foodDialogCtx?.touched.add(ev.target.name));
+
+async function lookupOpenFoodFacts(barcode) {
+  const msg = $("#foodLookupMsg");
+  if (!navigator.onLine) { msg.textContent = "Offline: enter the details from the nutrition label."; return; }
+  // EAN-13 prefixes 20-29 (and UPC number system 2, "02...") are in-store codes
+  // (deli, produce, priced-by-weight) that different stores reuse, so a public
+  // database match could be the wrong product.
+  if (barcode.length === 13 && (barcode[0] === "2" || barcode.startsWith("02"))) {
+    msg.textContent = "This is a store's own barcode (e.g. deli or produce), so it isn't looked up. Enter the details from the label.";
+    return;
+  }
+  msg.textContent = "Looking up this barcode in Open Food Facts…";
+  try {
+    const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(barcode)}.json?fields=product_name,brands,serving_size,serving_quantity,nutriments`);
+    const j = await res.json();
+    if (!foodDialog.open || foodDialogCtx?.barcode !== barcode) return;
+    const p = j.status === 1 ? j.product || {} : null;
+    const filled = p ? offToFood(p) : null;
+    if (!filled) {
+      msg.textContent = "Not found in Open Food Facts. Enter the details from the nutrition label.";
+      if (!isTouch()) foodForm.elements.name.focus();
+      return;
+    }
+    const f = foodForm.elements;
+    for (const [k, v] of Object.entries(filled)) {
+      if (v !== "" && v != null && !foodDialogCtx.touched.has(k)) f[k].value = v;
+    }
+    msg.textContent = filled.calories === ""
+      ? "Found the product name in Open Food Facts, but no nutrition info. Enter it from the label."
+      : "Filled in from Open Food Facts. Check it against the nutrition label before saving.";
+    msg.classList.add("found");
+  } catch {
+    if (foodDialog.open) msg.textContent = "Couldn't reach Open Food Facts. Enter the details from the nutrition label.";
+  }
+}
+
+// Open Food Facts product -> our per-serving food fields.
+function offToFood(p) {
+  const n = p.nutriments || {};
+  const brand = p.brands ? String(p.brands).split(",")[0].trim() : "";
+  const product = String(p.product_name || "").trim();
+  const name = brand && !product.toLowerCase().includes(brand.toLowerCase())
+    ? `${brand} ${product}`.trim() : (product || brand);
+  const keys = { calories: "energy-kcal", protein: "proteins", fat: "fat", carbs: "carbohydrates" };
+  const get = (suffix) => {
+    const out = {};
+    for (const [k, off] of Object.entries(keys)) {
+      const v = Number(n[`${off}_${suffix}`]);
+      out[k] = Number.isFinite(v) && n[`${off}_${suffix}`] !== undefined ? v : null;
+    }
+    return out;
+  };
+  let per = get("serving");
+  let servingLabel = p.serving_size || "";
+  if (per.calories == null) {
+    const per100 = get("100g");
+    const q = Number(p.serving_quantity);
+    if (per100.calories != null && q > 0) {
+      per = Object.fromEntries(Object.entries(per100).map(([k, v]) => [k, v == null ? null : (v * q) / 100]));
+      servingLabel = p.serving_size || `${q} g`;
+    } else if (per100.calories != null) {
+      per = per100;
+      servingLabel = "100 g";
+    }
+  }
+  if (!name && per.calories == null) return null;
+  const val = (v) => (v == null ? "" : round1(v));
+  return {
+    name,
+    servingLabel,
+    calories: val(per.calories), protein: val(per.protein), fat: val(per.fat), carbs: val(per.carbs),
+  };
+}
+
+foodForm.addEventListener("submit", () => {
+  const f = foodForm.elements;
+  const food = {
+    barcode: foodDialogCtx.barcode,
+    name: f.name.value.trim() || "Unnamed food",
+    servingLabel: f.servingLabel.value.trim(),
+    updatedAt: Date.now(),
+  };
+  for (const m of MACROS) food[m.key] = Math.max(0, Number(f[m.key].value) || 0);
+  commit({ t: "food.put", food });
+  const cb = foodDialogCtx.onSave;
+  foodDialogCtx = null;
+  cb?.(food);
+  if (myFoodsDialog.open) renderMyFoods();
+});
+
+// ---- My foods ----
+const myFoodsDialog = $("#myFoodsDialog");
+
+function renderMyFoods() {
+  const q = $("#foodSearch").value.trim().toLowerCase();
+  const foods = Object.values(state.foods)
+    .filter((x) => !q || x.name.toLowerCase().includes(q) || x.barcode.includes(q))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const total = Object.keys(state.foods).length;
+  $("#myFoodsEmpty").hidden = foods.length > 0;
+  $("#myFoodsEmpty").textContent = total
+    ? "No saved foods match your search."
+    : "No saved foods yet. Scan a barcode when adding a meal to save one.";
+  $("#myFoodsList").innerHTML = foods.map((x) => `
+    <li class="entry">
+      <div>
+        <div class="title">${escapeHtml(x.name)}</div>
+        <div class="detail">${x.servingLabel ? `${escapeHtml(x.servingLabel)} · ` : ""}<b>${fmt(x.calories)}</b> kcal · P ${fmt(x.protein)}g · F ${fmt(x.fat)}g · C ${fmt(x.carbs)}g</div>
+        <div class="detail barcode-num">${escapeHtml(x.barcode)}</div>
+      </div>
+      <div class="entry-actions">
+        <button class="primary small-btn" data-food-log="${escapeHtml(x.barcode)}">Log</button>
+        <button class="icon-btn small" data-food-edit="${escapeHtml(x.barcode)}" title="Edit" aria-label="Edit">✎</button>
+        <button class="icon-btn small" data-food-del="${escapeHtml(x.barcode)}" title="Delete" aria-label="Delete">✕</button>
+      </div>
+    </li>`).join("");
+}
+
+$("#openMyFoods").addEventListener("click", () => {
+  $("#foodSearch").value = "";
+  renderMyFoods();
+  myFoodsDialog.showModal();
+});
+$("#foodSearch").addEventListener("input", renderMyFoods);
+$("#myFoodsList").addEventListener("click", (ev) => {
+  const log = ev.target.closest("[data-food-log]");
+  const edit = ev.target.closest("[data-food-edit]");
+  const del = ev.target.closest("[data-food-del]");
+  if (log) {
+    myFoodsDialog.close();
+    openMealDialog(null, { food: log.dataset.foodLog });
+  } else if (edit) {
+    const food = state.foods[edit.dataset.foodEdit];
+    if (food) openFoodDialog(food, { isNew: false });
+  } else if (del) {
+    const food = state.foods[del.dataset.foodDel];
+    if (food && confirm(`Delete "${food.name}" from My foods? Meals you already logged stay as they are.`)) {
+      commit({ t: "food.del", barcode: food.barcode });
+      renderMyFoods();
+    }
+  }
+});
+$("#scanNewFood").addEventListener("click", () => {
+  openScanner((code) => {
+    const food = state.foods[code];
+    openFoodDialog(food || { barcode: code }, { isNew: !food });
+  });
 });
 
 // ======================================================================

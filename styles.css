@@ -346,3 +346,44 @@ main { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
   .tabs::-webkit-scrollbar { display: none; }
   .tab { flex: 1 0 auto; padding: 6px 7px; font-size: 0.8rem; }
 }
+
+/* ================= Barcodes & My foods ================= */
+.scan-btn { width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px; margin-bottom: 12px; padding: 10px; font-weight: 600; }
+.linked-food {
+  border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--card));
+}
+.linked-food-info { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+.linked-food-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.linked-food-row .link-btn { margin-left: 10px; }
+
+.scan-dialog { width: min(480px, 96vw); }
+.scan-view { position: relative; background: #000; border-radius: 12px; overflow: hidden; aspect-ratio: 4 / 3; }
+.scan-view video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.scan-frame {
+  position: absolute; left: 10%; right: 10%; top: 32%; bottom: 32%;
+  border: 3px solid rgba(255,255,255,.9); border-radius: 10px;
+  box-shadow: 0 0 0 999px rgba(0,0,0,.35);
+}
+.scan-msg { margin: 10px 0; color: var(--muted); }
+.scan-msg.bad { color: var(--over); }
+.manual-code { display: flex; gap: 8px; margin-bottom: 6px; }
+.manual-code input {
+  flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+}
+.food-lookup { color: var(--muted); margin: 0 0 10px; min-height: 1.2em; }
+.food-lookup.found { color: var(--text); }
+.barcode-num { font-variant-numeric: tabular-nums; letter-spacing: .03em; }
+.food-search {
+  width: 100%; font: inherit; font-size: 16px; padding: 8px 10px; border-radius: 8px; margin-bottom: 8px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+}
+#myFoodsDialog .card-head { margin-bottom: 10px; }
+#myFoodsList { max-height: 55vh; overflow-y: auto; }
+/* Keep two-column form fields inside narrow dialogs (no sideways scrolling) */
+.grid-2 > label { min-width: 0; }
+dialog input, dialog select, dialog textarea { min-width: 0; width: 100%; box-sizing: border-box; }
+dialog label.inline input { width: 70px; }
+.linked-food-row label.inline input { width: 80px; }
+dialog { overflow-x: hidden; }
