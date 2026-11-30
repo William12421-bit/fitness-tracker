@@ -2,8 +2,9 @@
 // App files are fetched fresh when online (so updates show up right away) and
 // served from the cache when offline. Your data is never cached here; it lives
 // in the app's own storage and syncs to the database.
+// Bump CACHE (and APP_VERSION in app.js) with each release.
 
-const CACHE = "fitness-tracker-v1";
+const CACHE = "fitness-tracker-v2";
 const APP_FILES = [
   "./",
   "index.html",
@@ -19,7 +20,7 @@ const APP_FILES = [
 ];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(APP_FILES)).then(() => self.skipWaiting()));
+  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(APP_FILES.map((u) => new Request(u, { cache: "no-cache" })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
@@ -39,7 +40,9 @@ self.addEventListener("fetch", (event) => {
 
   // Network first, cache as fallback.
   event.respondWith(
-    fetch(req)
+    // "no-cache" = always ask the server if the file changed (it answers
+    // "not modified" cheaply), instead of reusing a copy for up to 10 minutes.
+    fetch(req, { cache: "no-cache" })
       .then((res) => {
         if (res.ok) {
           const copy = res.clone();

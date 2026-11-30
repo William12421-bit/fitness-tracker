@@ -28,6 +28,7 @@ const WORKOUT_KINDS = {
 const DEFAULT_TARGETS = { calories: 2200, protein: 150, fat: 70, carbs: 240 };
 const DEFAULT_PREFS = { weightUnit: "lb", distUnit: "mi", goalWeightKg: null, stepGoal: 10000 };
 const STORAGE_KEY = "macroTracker.v1";
+const APP_VERSION = "1.2"; // bump with each release (and CACHE in sw.js)
 
 const KG_PER_LB = 0.45359237;
 const KM_PER_MI = 1.609344;
@@ -1447,8 +1448,27 @@ async function init() {
   });
 }
 
+// ---- Updates ----
+// When a new version is published, the new service worker takes over and the
+// page reloads into it -- but never while someone is typing or has a form open.
 if ("serviceWorker" in navigator && window.isSecureContext && location.protocol !== "file:") {
-  navigator.serviceWorker.register("sw.js").catch((e) => console.warn("Service worker:", e));
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  const reloadWhenIdle = () => {
+    if (reloading) return;
+    const a = document.activeElement;
+    const busy = document.querySelector("dialog[open]") || (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+    if (busy && !document.hidden) { setTimeout(reloadWhenIdle, 3000); return; }
+    reloading = true;
+    location.reload();
+  };
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (hadController) reloadWhenIdle(); });
+  navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((reg) => {
+    // Phones often resume the app instead of reopening it: check for updates then too.
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) reg.update().catch(() => {}); });
+    setInterval(() => reg.update().catch(() => {}), 30 * 60 * 1000);
+  }).catch((e) => console.warn("Service worker:", e));
 }
+$("#appVersion").textContent = `Version ${APP_VERSION}`;
 
 init();
