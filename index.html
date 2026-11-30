@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Fitness Tracker</title>
+  <meta name="theme-color" content="#2563eb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Fitness">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icons/favicon.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- ================= SIGN-IN ================= -->
+  <section id="authScreen" class="auth-screen" hidden>
+    <form id="authForm" class="auth-card">
+      <img src="icons/icon-192.png" alt="" width="64" height="64">
+      <h1>Fitness Tracker</h1>
+      <p class="muted small">Sign in to see your data on this device.</p>
+      <label>Email<input name="email" type="email" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button name="submit" type="submit" class="primary">Sign in</button>
+      <p id="authMsg" class="auth-msg" role="alert"></p>
+    </form>
+  </section>
+
+  <!-- ================= NOT CONFIGURED ================= -->
+  <section id="setupScreen" class="auth-screen" hidden>
+    <div class="auth-card">
+      <h1>Almost ready</h1>
+      <p class="small">This copy of the app isn't connected to a database yet. Put your Supabase
+        project URL and key in <code>config.js</code> (see <code>README.md</code>).</p>
+    </div>
+  </section>
+
+  <div id="appShell" hidden>
+  <header class="topbar">
+    <h1>Fitness Tracker</h1>
+    <nav class="tabs" role="tablist">
+      <button class="tab" role="tab" data-page="nutrition">Nutrition</button>
+      <button class="tab" role="tab" data-page="workouts">Workouts</button>
+      <button class="tab" role="tab" data-page="steps">Steps</button>
+      <button class="tab" role="tab" data-page="weight">Weight</button>
+    </nav>
+    <div class="topbar-right">
+      <span id="saveStatus" class="save-status" role="status" aria-live="polite"></span>
+      <button id="openSettings" class="icon-btn" aria-label="Settings" title="Settings">⚙</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" role="status" hidden></div>
+  <input type="file" id="importFile" accept=".json,application/json" hidden>
+
+  <main>
+    <!-- Shared day navigation (Nutrition + Workouts) -->
+    <nav class="day-nav" id="dayNav">
+      <button id="prevDay" class="icon-btn" aria-label="Previous day">‹</button>
+      <div class="day-label">
+        <span id="dayName"></span>
+        <button id="goToday" class="link-btn" hidden>Back to today</button>
+      </div>
+      <button id="nextDay" class="icon-btn" aria-label="Next day">›</button>
+    </nav>
+
+    <!-- ================= NUTRITION ================= -->
+    <section class="page" id="page-nutrition">
+      <div class="card">
+        <h2>Daily progress</h2>
+        <div id="progress"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Meals &amp; snacks</h2>
+          <button id="addEntry" class="primary">+ Add</button>
+        </div>
+        <ul id="entries" class="list"></ul>
+        <p id="emptyMsg" class="muted">Nothing logged yet for this day.</p>
+      </div>
+    </section>
+
+    <!-- ================= WORKOUTS ================= -->
+    <section class="page" id="page-workouts" hidden>
+      <div class="card">
+        <h2>Day summary</h2>
+        <div class="tiles" id="workoutSummary"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Workouts</h2>
+          <button id="addWorkout" class="primary">+ Add</button>
+        </div>
+        <ul id="workouts" class="list"></ul>
+        <p id="emptyWorkouts" class="muted">No workouts logged for this day.</p>
+      </div>
+    </section>
+
+    <!-- ================= STEPS ================= -->
+    <section class="page" id="page-steps" hidden>
+      <div class="card">
+        <h2>Today</h2>
+        <div id="stepsToday"></div>
+      </div>
+
+      <div class="card">
+        <h2>Log steps</h2>
+        <form id="stepsForm" class="weight-form">
+          <label>Date<input name="date" type="date" required></label>
+          <label>Steps<input name="steps" type="number" min="0" step="1" required placeholder="0"></label>
+          <button type="submit" class="primary">Save</button>
+        </form>
+        <p class="muted small" id="stepsFormHint"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Steps over time</h2>
+          <div class="seg" id="stepsRangeSeg" role="group" aria-label="Time range">
+            <button data-range="7">7D</button>
+            <button data-range="30">30D</button>
+            <button data-range="90">90D</button>
+          </div>
+        </div>
+        <div class="tiles" id="stepsStats"></div>
+        <div class="chart-wrap" id="stepsChartWrap">
+          <svg id="stepsChart" class="chart" role="img" aria-label="Daily steps bar chart"></svg>
+          <div class="tooltip" id="stepsTip" hidden></div>
+        </div>
+        <p id="emptySteps" class="muted">No steps logged in this range yet.</p>
+      </div>
+
+      <div class="card">
+        <h2>History</h2>
+        <ul id="stepsHistory" class="list"></ul>
+      </div>
+    </section>
+
+    <!-- ================= WEIGHT ================= -->
+    <section class="page" id="page-weight" hidden>
+      <div class="card">
+        <h2>Log weight</h2>
+        <form id="weightForm" class="weight-form">
+          <label>Date<input name="date" type="date" required></label>
+          <label><span>Weight (<span class="wunit">lb</span>)</span><input name="weight" type="number" min="0" step="0.1" required placeholder="0.0"></label>
+          <button type="submit" class="primary">Save</button>
+        </form>
+        <p class="muted small" id="weightFormHint"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Weight over time</h2>
+          <div class="seg" id="rangeSeg" role="group" aria-label="Time range">
+            <button data-range="30">1M</button>
+            <button data-range="90">3M</button>
+            <button data-range="180">6M</button>
+            <button data-range="365">1Y</button>
+            <button data-range="all">All</button>
+          </div>
+        </div>
+        <div class="tiles" id="weightStats"></div>
+        <div class="chart-wrap" id="chartWrap">
+          <svg id="weightChart" role="img" aria-label="Weight over time line chart"></svg>
+          <div class="tooltip" id="chartTip" hidden></div>
+        </div>
+        <p id="emptyWeights" class="muted">Log at least two weigh-ins to see a trend line.</p>
+      </div>
+
+      <div class="card">
+        <h2>History</h2>
+        <ul id="weightHistory" class="list"></ul>
+      </div>
+    </section>
+  </main>
+  </div>
+
+  <!-- ================= SETTINGS DIALOG ================= -->
+  <dialog id="settingsDialog">
+    <form id="settingsForm" method="dialog">
+      <h2>Settings</h2>
+      <h3>Daily nutrition targets</h3>
+      <div class="grid-2">
+        <label>Calories (kcal)<input name="calories" type="number" min="0" step="1" required></label>
+        <label>Protein (g)<input name="protein" type="number" min="0" step="1" required></label>
+        <label>Fat (g)<input name="fat" type="number" min="0" step="1" required></label>
+        <label>Carbs (g)<input name="carbs" type="number" min="0" step="1" required></label>
+      </div>
+      <p class="muted small" id="macroCals"></p>
+
+      <h3>Units &amp; goals</h3>
+      <div class="grid-2">
+        <label>Weight unit
+          <select name="weightUnit"><option value="lb">Pounds (lb)</option><option value="kg">Kilograms (kg)</option></select>
+        </label>
+        <label>Distance unit
+          <select name="distUnit"><option value="mi">Miles (mi)</option><option value="km">Kilometers (km)</option></select>
+        </label>
+        <label>Goal weight (optional)<input name="goalWeight" type="number" min="0" step="0.1" placeholder="—"></label>
+        <label>Daily step goal<input name="stepGoal" type="number" min="0" step="500" placeholder="10000"></label>
+      </div>
+
+      <h3>Account</h3>
+      <div class="account-row">
+        <span class="small">Signed in as <b id="accountEmail"></b></span>
+        <button type="button" class="secondary" id="signOutBtn">Sign out</button>
+      </div>
+
+      <h3>Backup</h3>
+      <div class="backup-row">
+        <button type="button" class="secondary" id="exportBtn">Export data</button>
+        <button type="button" class="secondary" id="importBtn">Import data</button>
+      </div>
+      <p class="muted small">Export downloads a copy of all your data. Import replaces everything with a backup file.</p>
+
+      <div class="actions">
+        <button type="button" class="secondary" data-close>Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ================= MEAL DIALOG ================= -->
+  <dialog id="entryDialog">
+    <form id="entryForm" method="dialog">
+      <h2 id="entryTitle">Add meal or snack</h2>
+      <label>Name<input name="name" type="text" placeholder="e.g. Chicken &amp; rice" required></label>
+      <label>Type
+        <select name="type">
+          <option>Breakfast</option>
+          <option>Lunch</option>
+          <option>Dinner</option>
+          <option>Snack</option>
+        </select>
+      </label>
+      <div class="grid-2">
+        <label>Calories (kcal)<input name="calories" type="number" min="0" step="any" value="0"></label>
+        <label>Protein (g)<input name="protein" type="number" min="0" step="any" value="0"></label>
+        <label>Fat (g)<input name="fat" type="number" min="0" step="any" value="0"></label>
+        <label>Carbs (g)<input name="carbs" type="number" min="0" step="any" value="0"></label>
+      </div>
+      <div class="actions">
+        <button type="button" class="secondary" data-close>Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ================= WORKOUT DIALOG ================= -->
+  <dialog id="workoutDialog" class="wide">
+    <form id="workoutForm" method="dialog">
+      <h2 id="workoutTitle">Add workout</h2>
+
+      <div class="grid-2">
+        <label>Type
+          <select name="kind">
+            <option value="strength">Strength</option>
+            <option value="cardio">Cardio</option>
+            <option value="flexibility">Flexibility / Mobility</option>
+            <option value="sports">Sports</option>
+            <option value="other">Other</option>
+          </select>
+        </label>
+        <label>Name (optional)<input name="name" type="text" placeholder="e.g. Push day"></label>
+      </div>
+
+      <!-- Strength-only -->
+      <div class="kind-section" data-kind="strength">
+        <div class="field">
+          <span class="field-label">Muscle groups</span>
+          <div class="multiselect" id="muscleSelect">
+            <button type="button" class="ms-toggle"><span class="ms-value">Select muscle groups</span><span aria-hidden="true">▾</span></button>
+            <div class="ms-panel" hidden></div>
+          </div>
+        </div>
+        <div class="field">
+          <span class="field-label">Exercises</span>
+          <table class="ex-table">
+            <thead><tr><th>Exercise</th><th>Sets</th><th>Reps</th><th>Weight (<span class="wunit">lb</span>)</th><th></th></tr></thead>
+            <tbody id="exerciseRows"></tbody>
+          </table>
+          <button type="button" class="link-btn" id="addExercise">+ Add exercise</button>
+        </div>
+      </div>
+
+      <!-- Cardio-only -->
+      <div class="kind-section" data-kind="cardio">
+        <div class="grid-2">
+          <label>Activity
+            <select name="activity">
+              <option>Running</option>
+              <option>Walking</option>
+              <option>Biking</option>
+              <option>Swimming</option>
+              <option>Rowing</option>
+              <option>Elliptical</option>
+              <option>Hiking</option>
+              <option>Stair climber</option>
+              <option>Jump rope</option>
+              <option>Other</option>
+            </select>
+          </label>
+          <label><span>Distance (<span class="dunit">mi</span>)</span><input name="distance" type="number" min="0" step="0.01" placeholder="0.00"></label>
+          <label>Avg heart rate (bpm)<input name="heartRate" type="number" min="0" step="1" placeholder="optional"></label>
+          <label><span>Elevation gain (<span class="eunit">ft</span>)</span><input name="elevation" type="number" min="0" step="1" placeholder="optional"></label>
+        </div>
+      </div>
+
+      <!-- Shared -->
+      <div class="field">
+        <span class="field-label">Duration</span>
+        <div class="duration">
+          <label class="inline"><input name="dh" type="number" min="0" step="1" placeholder="0"> h</label>
+          <label class="inline"><input name="dm" type="number" min="0" max="59" step="1" placeholder="0"> min</label>
+          <label class="inline"><input name="ds" type="number" min="0" max="59" step="1" placeholder="0"> sec</label>
+        </div>
+      </div>
+      <p class="muted small" id="paceHint"></p>
+
+      <div class="grid-2">
+        <label>Calories burned (optional)<input name="caloriesBurned" type="number" min="0" step="1" placeholder="—"></label>
+      </div>
+      <label>Notes<textarea name="notes" rows="2" placeholder="optional"></textarea></label>
+
+      <div class="actions">
+        <button type="button" class="secondary" data-close>Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

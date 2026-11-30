@@ -1,0 +1,1333 @@
+// Fitness Tracker — nutrition, workouts and weight.
+// All data is stored in the browser's localStorage.
+// Canonical storage units: weight in kg, distance in km, elevation in meters, duration in seconds.
+
+// ======================================================================
+// Constants
+// ======================================================================
+const MACROS = [
+  { key: "calories", label: "Calories", unit: "kcal", color: "var(--c-calories)" },
+  { key: "protein",  label: "Protein",  unit: "g",    color: "var(--c-protein)" },
+  { key: "fat",      label: "Fat",      unit: "g",    color: "var(--c-fat)" },
+  { key: "carbs",    label: "Carbs",    unit: "g",    color: "var(--c-carbs)" },
+];
+
+const MUSCLE_GROUPS = [
+  "Chest", "Back", "Shoulders", "Biceps", "Triceps", "Forearms",
+  "Core / Abs", "Quads", "Hamstrings", "Glutes", "Calves", "Full body",
+];
+
+const WORKOUT_KINDS = {
+  strength: "Strength",
+  cardio: "Cardio",
+  flexibility: "Flexibility",
+  sports: "Sports",
+  other: "Other",
+};
+
+const DEFAULT_TARGETS = { calories: 2200, protein: 150, fat: 70, carbs: 240 };
+const DEFAULT_PREFS = { weightUnit: "lb", distUnit: "mi", goalWeightKg: null, stepGoal: 10000 };
+const STORAGE_KEY = "macroTracker.v1";
+
+const KG_PER_LB = 0.45359237;
+const KM_PER_MI = 1.609344;
+const M_PER_FT = 0.3048;
+
+// ======================================================================
+// State
+// ======================================================================
+// Data lives in a Supabase database (settings in config.js) so the app works
+// the same on phone and computer. Every edit is recorded as a small "op"
+// (add meal, set steps, ...). Ops are applied on this device immediately,
+// kept in this device's storage until the server confirms them (so the app
+// works offline), and replayed on top of the newest server copy if another
+// device saved first -- so edits from two devices are merged, not lost.
+
+function normalizeState(raw) {
+  raw = raw && typeof raw === "object" ? raw : {};
+  return {
+    targets: { ...DEFAULT_TARGETS, ...(raw.targets || {}) },
+    prefs: { ...DEFAULT_PREFS, ...(raw.prefs || {}) },
+    days: raw.days || {},          // date -> [meal entries]
+    workouts: raw.workouts || {},  // date -> [workouts]
+    weights: raw.weights || {},    // date -> kg
+    steps: raw.steps || {},        // date -> step count
+  };
+}
+const clone = (o) => JSON.parse(JSON.stringify(o));
+function replaceState(raw) {
+  const fresh = normalizeState(raw);
+  for (const k of Object.keys(state)) delete state[k];
+  Object.assign(state, fresh);
+}
+const hasAnyData = (s) =>
+  [s.days, s.workouts, s.weights, s.steps].some((o) => o && Object.keys(o).length > 0);
+
+// ---- Ops ----
+function putInList(map, date, entry) {
+  const list = map[date] || (map[date] = []);
+  const i = list.findIndex((e) => e.id === entry.id);
+  if (i >= 0) list[i] = entry; else list.push(entry);
+}
+function removeFromList(map, date, id) {
+  if (!map[date]) return;
+  map[date] = map[date].filter((e) => e.id !== id);
+  if (!map[date].length) delete map[date];
+}
+function applyOp(s, op) {
+  switch (op.t) {
+    case "meal.put":    putInList(s.days, op.date, op.entry); break;
+    case "meal.del":    removeFromList(s.days, op.date, op.id); break;
+    case "workout.put": putInList(s.workouts, op.date, op.entry); break;
+    case "workout.del": removeFromList(s.workouts, op.date, op.id); break;
+    case "weight.set":  s.weights[op.date] = op.kg; break;
+    case "weight.del":  delete s.weights[op.date]; break;
+    case "steps.set":   s.steps[op.date] = op.steps; break;
+    case "steps.del":   delete s.steps[op.date]; break;
+    case "settings":
+      Object.assign(s.targets, op.targets || {});
+      Object.assign(s.prefs, op.prefs || {});
+      break;
+    case "replace": {
+      const fresh = normalizeState(clone(op.data));
+      for (const k of Object.keys(s)) delete s[k];
+      Object.assign(s, fresh);
+      break;
+    }
+  }
+}
+function applyOps(base, ops) {
+  const s = normalizeState(clone(base));
+  for (const op of ops) applyOp(s, op);
+  return s;
+}
+
+// ---- This device's copy ----
+// base/baseRev = the last server copy we know of; pending = our ops not yet on the server.
+const sync = { userId: null, email: "", base: normalizeState(null), baseRev: 0, pending: [] };
+const cacheKey = (uid) => `fitnessTracker.cache.${uid}`;
+const LAST_USER_KEY = "fitnessTracker.lastUser";
+
+function loadCache(uid) {
+  try {
+    const c = JSON.parse(localStorage.getItem(cacheKey(uid)));
+    if (c) {
+      sync.base = normalizeState(c.base);
+      sync.baseRev = c.baseRev || 0;
+      sync.pending = Array.isArray(c.pending) ? c.pending : [];
+      return;
+    }
+  } catch { /* fall through */ }
+  sync.base = normalizeState(null);
+  sync.baseRev = 0;
+  sync.pending = [];
+}
+function persistCache() {
+  if (!sync.userId) return;
+  localStorage.setItem(cacheKey(sync.userId),
+    JSON.stringify({ base: sync.base, baseRev: sync.baseRev, pending: sync.pending }));
+}
+
+// Every change in the app goes through here.
+function commit(op) {
+  op.ts = Date.now();
+  applyOp(state, op);
+  sync.pending.push(op);
+  persistCache();
+  updateSyncStatus();
+  scheduleSync(250);
+}
+
+// ---- Server (Supabase) ----
+let sb = null;
+const supabaseRemote = {
+  async get() {
+    const { data, error } = await sb.from("app_state").select("data, rev").eq("user_id", sync.userId).maybeSingle();
+    if (error) throw error;
+    return data ? { data: data.data, rev: Number(data.rev) } : null;
+  },
+  // Saves only if the server is still at baseRev. Returns the new rev, or null if
+  // another device saved first.
+  async put(data, baseRev) {
+    if (!baseRev) {
+      const { error } = await sb.from("app_state").insert({ user_id: sync.userId, data, rev: 1 });
+      if (error) { if (error.code === "23505") return null; throw error; }
+      return 1;
+    }
+    const { data: rows, error } = await sb.from("app_state")
+      .update({ data, rev: baseRev + 1 })
+      .eq("user_id", sync.userId).eq("rev", baseRev)
+      .select("rev");
+    if (error) throw error;
+    return rows && rows.length ? Number(rows[0].rev) : null;
+  },
+};
+const remote = () => window.__testRemote || supabaseRemote;
+
+let syncing = false;
+let syncAgain = false;
+let syncFailed = false;
+let syncTimer = null;
+
+function scheduleSync(delay = 0) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(runSync, delay);
+}
+
+async function runSync() {
+  if (!sync.userId) return;
+  if (syncing) { syncAgain = true; return; }
+  if (!navigator.onLine) { updateSyncStatus(); return; }
+  syncing = true;
+  updateSyncStatus();
+  try {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      syncAgain = false;
+      if (!sync.pending.length) {
+        // Nothing to send: just pick up changes made on other devices.
+        const r = await remote().get();
+        if (r && r.rev !== sync.baseRev) adoptRemote(r);
+        break;
+      }
+      const sending = sync.pending.slice();
+      const next = applyOps(sync.base, sending);
+      const rev = await remote().put(next, sync.baseRev);
+      if (rev == null) {
+        // Another device saved first: take its copy and replay our changes on top.
+        const r = await remote().get();
+        if (r) adoptRemote(r); else { sync.baseRev = 0; }
+        continue;
+      }
+      sync.base = next;
+      sync.baseRev = rev;
+      sync.pending = sync.pending.slice(sending.length);
+      persistCache();
+      if (!sync.pending.length) break;
+    }
+    syncFailed = false;
+  } catch (err) {
+    console.error("Sync failed:", err);
+    syncFailed = true;
+    scheduleSync(20000); // keep trying quietly
+  } finally {
+    syncing = false;
+    updateSyncStatus();
+    if (syncAgain) scheduleSync(0);
+  }
+}
+
+function adoptRemote(r) {
+  sync.base = normalizeState(r.data);
+  sync.baseRev = r.rev;
+  replaceState(applyOps(sync.base, sync.pending));
+  persistCache();
+  safeRender();
+}
+
+// Don't redraw underneath someone who's typing or has a form open.
+let renderDeferred = false;
+function safeRender() {
+  const a = document.activeElement;
+  const busy = document.querySelector("dialog[open]") ||
+    (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+  if (busy) { renderDeferred = true; return; }
+  renderDeferred = false;
+  render();
+}
+document.addEventListener("focusout", () => setTimeout(() => { if (renderDeferred) safeRender(); }, 0));
+document.querySelectorAll("dialog").forEach((d) =>
+  d.addEventListener("close", () => setTimeout(() => { if (renderDeferred) safeRender(); }, 0)));
+
+window.addEventListener("online", () => scheduleSync(0));
+window.addEventListener("offline", updateSyncStatus);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleSync(0); });
+setInterval(() => { if (!document.hidden) scheduleSync(0); }, 60000);
+
+function updateSyncStatus() {
+  const el = $("#saveStatus");
+  if (!el) return;
+  const n = sync.pending.length;
+  const changes = `${n} change${n === 1 ? "" : "s"}`;
+  let cls, text;
+  if (!sync.userId) { el.textContent = ""; return; }
+  if (!navigator.onLine) { cls = "warn"; text = n ? `Offline – ${changes} will sync later` : "Offline"; }
+  else if (syncing) { cls = "busy"; text = "Syncing…"; }
+  else if (syncFailed) { cls = "bad"; text = n ? `Not synced – ${changes} waiting, retrying` : "Can't reach server – retrying"; }
+  else if (n) { cls = "busy"; text = `${changes} waiting`; }
+  else { cls = "ok"; text = "Synced"; }
+  el.className = `save-status ${cls}`;
+  el.textContent = text;
+  el.title = text;
+}
+
+// ---- Banner ----
+let bannerKind = null;
+function showBanner(kind, html) {
+  const b = $("#banner");
+  bannerKind = kind;
+  b.className = `banner ${kind}`;
+  b.innerHTML = `<div>${html}</div><button class="banner-close" aria-label="Dismiss">✕</button>`;
+  b.hidden = false;
+  b.querySelector(".banner-close").addEventListener("click", () => { b.hidden = true; });
+}
+function hideBanner(kind) {
+  if (!kind || bannerKind === kind) $("#banner").hidden = true;
+}
+
+const state = normalizeState(null);
+let currentDate = todayKey();
+let currentPage = "nutrition";
+let weightRange = "90";
+
+// ======================================================================
+// Helpers
+// ======================================================================
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+const fmt = (n, digits = 1) => {
+  const p = 10 ** digits;
+  return (Math.round(n * p) / p).toLocaleString(undefined, { maximumFractionDigits: digits });
+};
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()));
+const num = (v) => { const n = Number(v); return Number.isFinite(n) && v !== "" && v != null ? n : null; };
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// Unit conversion: display <-> canonical
+const wUnit = () => state.prefs.weightUnit;
+const dUnit = () => state.prefs.distUnit;
+const eUnit = () => (dUnit() === "mi" ? "ft" : "m");
+const kgToDisp = (kg) => (wUnit() === "lb" ? kg / KG_PER_LB : kg);
+const dispToKg = (v) => (wUnit() === "lb" ? v * KG_PER_LB : v);
+const kmToDisp = (km) => (dUnit() === "mi" ? km / KM_PER_MI : km);
+const dispToKm = (v) => (dUnit() === "mi" ? v * KM_PER_MI : v);
+const mToDisp = (m) => (eUnit() === "ft" ? m / M_PER_FT : m);
+const dispToM = (v) => (eUnit() === "ft" ? v * M_PER_FT : v);
+
+function fmtDuration(sec) {
+  sec = Math.round(sec || 0);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  if (h) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+function fmtMinutes(sec) {
+  const mins = Math.round((sec || 0) / 60);
+  if (mins < 60) return `${mins} min`;
+  return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
+function paceText(distKm, sec) {
+  if (!distKm || !sec) return "";
+  const d = kmToDisp(distKm);
+  const pace = sec / d;            // sec per unit
+  const speed = d / (sec / 3600);  // unit per hour
+  return `${fmtDuration(pace)} /${dUnit()} · ${fmt(speed)} ${dUnit() === "mi" ? "mph" : "km/h"}`;
+}
+
+// ======================================================================
+// Date helpers
+// ======================================================================
+function todayKey() { return toKey(new Date()); }
+function toKey(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function fromKey(key) {
+  const [y, m, d] = key.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+function shiftDay(key, delta) {
+  const d = fromKey(key);
+  d.setDate(d.getDate() + delta);
+  return toKey(d);
+}
+function prettyDay(key) {
+  const diff = Math.round((fromKey(key) - fromKey(todayKey())) / 86400000);
+  const base = fromKey(key).toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+  if (diff === 0) return `Today · ${base}`;
+  if (diff === -1) return `Yesterday · ${base}`;
+  if (diff === 1) return `Tomorrow · ${base}`;
+  return base;
+}
+const shortDate = (key, withYear = false) =>
+  fromKey(key).toLocaleDateString(undefined, { month: "short", day: "numeric", ...(withYear ? { year: "numeric" } : {}) });
+
+// ======================================================================
+// Page switching
+// ======================================================================
+function showPage(page) {
+  if (!["nutrition", "workouts", "steps", "weight"].includes(page)) page = "nutrition";
+  currentPage = page;
+  $$(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.page === page)));
+  $$(".page").forEach((p) => { p.hidden = p.id !== `page-${page}`; });
+  $("#dayNav").hidden = page === "weight" || page === "steps";
+  if (location.hash !== `#${page}`) history.replaceState(null, "", `#${page}`);
+  render();
+}
+$$(".tab").forEach((t) => t.addEventListener("click", () => showPage(t.dataset.page)));
+
+function render() {
+  $$(".wunit").forEach((el) => (el.textContent = wUnit()));
+  $$(".dunit").forEach((el) => (el.textContent = dUnit()));
+  $$(".eunit").forEach((el) => (el.textContent = eUnit()));
+  $("#dayName").textContent = prettyDay(currentDate);
+  $("#goToday").hidden = currentDate === todayKey();
+  if (currentPage === "nutrition") renderNutrition();
+  if (currentPage === "workouts") renderWorkouts();
+  if (currentPage === "steps") renderSteps();
+  if (currentPage === "weight") renderWeight();
+}
+
+// ======================================================================
+// NUTRITION
+// ======================================================================
+const mealsFor = (key) => state.days[key] || [];
+
+function macroTotals(entries) {
+  const t = { calories: 0, protein: 0, fat: 0, carbs: 0 };
+  for (const e of entries) for (const m of MACROS) t[m.key] += Number(e[m.key]) || 0;
+  return t;
+}
+
+function renderNutrition() {
+  const list = mealsFor(currentDate);
+  const t = macroTotals(list);
+
+  $("#progress").innerHTML = MACROS.map((m) => {
+    const target = Number(state.targets[m.key]) || 0;
+    const value = t[m.key];
+    const pct = target > 0 ? (value / target) * 100 : 0;
+    const over = target > 0 && value > target;
+    const remaining = target - value;
+    const note = target === 0 ? "" : over ? ` · ${fmt(-remaining)} over` : ` · ${fmt(remaining)} left`;
+    return `
+      <div class="macro${over ? " over" : ""}">
+        <div class="macro-head">
+          <span class="name"><span class="dot" style="background:${m.color}"></span>${m.label}</span>
+          <span class="nums">${fmt(value)} / ${fmt(target)} ${m.unit} (${Math.round(pct)}%)${note}</span>
+        </div>
+        <div class="bar" role="progressbar" aria-label="${m.label}"
+             aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100">
+          <div class="fill" style="width:${Math.min(pct, 100)}%; background-color:${over ? "var(--over)" : m.color}"></div>
+        </div>
+      </div>`;
+  }).join("");
+
+  $("#emptyMsg").hidden = list.length > 0;
+  $("#entries").innerHTML = list.map((e) => `
+    <li class="entry">
+      <div>
+        <div class="title">${escapeHtml(e.name)}<span class="tag">${escapeHtml(e.type)}</span></div>
+        <div class="macros">
+          <b>${fmt(e.calories)}</b> kcal ·
+          P <b>${fmt(e.protein)}</b>g ·
+          F <b>${fmt(e.fat)}</b>g ·
+          C <b>${fmt(e.carbs)}</b>g
+        </div>
+      </div>
+      <div class="entry-actions">
+        <button class="icon-btn small" data-edit="${e.id}" title="Edit" aria-label="Edit">✎</button>
+        <button class="icon-btn small" data-delete="${e.id}" title="Delete" aria-label="Delete">✕</button>
+      </div>
+    </li>`).join("");
+}
+
+// ---- Meal dialog ----
+const entryDialog = $("#entryDialog");
+const entryForm = $("#entryForm");
+let editingMealId = null;
+
+function guessMealType() {
+  const h = new Date().getHours();
+  if (h < 11) return "Breakfast";
+  if (h < 15) return "Lunch";
+  if (h < 21) return "Dinner";
+  return "Snack";
+}
+
+function openMealDialog(entry) {
+  editingMealId = entry ? entry.id : null;
+  $("#entryTitle").textContent = entry ? "Edit meal or snack" : "Add meal or snack";
+  const f = entryForm.elements;
+  f.name.value = entry ? entry.name : "";
+  f.type.value = entry ? entry.type : guessMealType();
+  for (const m of MACROS) f[m.key].value = entry ? entry[m.key] : 0;
+  entryDialog.showModal();
+  f.name.focus();
+}
+
+$("#addEntry").addEventListener("click", () => openMealDialog(null));
+
+entryForm.addEventListener("submit", () => {
+  const f = entryForm.elements;
+  const data = { name: f.name.value.trim() || "Untitled", type: f.type.value };
+  for (const m of MACROS) data[m.key] = Math.max(0, Number(f[m.key].value) || 0);
+  const existing = editingMealId && mealsFor(currentDate).find((e) => e.id === editingMealId);
+  commit({ t: "meal.put", date: currentDate, entry: existing ? { ...existing, ...data } : { id: newId(), ...data } });
+  render();
+});
+
+$("#entries").addEventListener("click", (ev) => {
+  const editBtn = ev.target.closest("[data-edit]");
+  const delBtn = ev.target.closest("[data-delete]");
+  const list = mealsFor(currentDate);
+  if (editBtn) {
+    openMealDialog(list.find((e) => e.id === editBtn.dataset.edit));
+  } else if (delBtn) {
+    const entry = list.find((e) => e.id === delBtn.dataset.delete);
+    if (entry && confirm(`Delete "${entry.name}"?`)) {
+      commit({ t: "meal.del", date: currentDate, id: entry.id });
+      render();
+    }
+  }
+});
+
+// ======================================================================
+// WORKOUTS
+// ======================================================================
+const workoutsFor = (key) => state.workouts[key] || [];
+
+function workoutTitle(w) {
+  if (w.name) return w.name;
+  if (w.kind === "cardio") return w.activity || "Cardio";
+  if (w.kind === "strength" && w.muscles?.length) return `${w.muscles.slice(0, 3).join(", ")} workout`;
+  return WORKOUT_KINDS[w.kind] || "Workout";
+}
+
+function renderWorkouts() {
+  const list = workoutsFor(currentDate);
+  const totalSec = list.reduce((a, w) => a + (w.durationSec || 0), 0);
+  const totalKm = list.reduce((a, w) => a + (w.kind === "cardio" ? w.distanceKm || 0 : 0), 0);
+  const totalBurn = list.reduce((a, w) => a + (w.caloriesBurned || 0), 0);
+  const muscles = [...new Set(list.flatMap((w) => (w.kind === "strength" ? w.muscles || [] : [])))];
+
+  $("#workoutSummary").innerHTML = `
+    <div class="tile"><div class="label">Workouts</div><div class="value">${list.length}</div></div>
+    <div class="tile"><div class="label">Active time</div><div class="value">${fmtMinutes(totalSec)}</div></div>
+    <div class="tile"><div class="label">Distance</div><div class="value">${fmt(kmToDisp(totalKm), 2)} <small>${dUnit()}</small></div></div>
+    <div class="tile"><div class="label">Calories burned</div><div class="value">${fmt(totalBurn, 0)} <small>kcal</small></div></div>
+    ${muscles.length ? `<div class="tile" style="grid-column:1/-1"><div class="label">Muscle groups trained</div>
+      <div class="chips">${muscles.map((m) => `<span class="chip">${escapeHtml(m)}</span>`).join("")}</div></div>` : ""}
+  `;
+
+  $("#emptyWorkouts").hidden = list.length > 0;
+  $("#workouts").innerHTML = list.map((w) => {
+    const parts = [];
+    if (w.kind === "cardio") {
+      if (w.distanceKm) parts.push(`<b>${fmt(kmToDisp(w.distanceKm), 2)}</b> ${dUnit()}`);
+      if (w.durationSec) parts.push(`<b>${fmtDuration(w.durationSec)}</b>`);
+      const pace = paceText(w.distanceKm, w.durationSec);
+      if (pace) parts.push(pace);
+      if (w.heartRate) parts.push(`${fmt(w.heartRate, 0)} bpm`);
+      if (w.elevationM) parts.push(`${fmt(mToDisp(w.elevationM), 0)} ${eUnit()} gain`);
+    } else if (w.durationSec) {
+      parts.push(`<b>${fmtMinutes(w.durationSec)}</b>`);
+    }
+    if (w.caloriesBurned) parts.push(`${fmt(w.caloriesBurned, 0)} kcal burned`);
+
+    const chips = w.kind === "strength" && w.muscles?.length
+      ? `<div class="chips">${w.muscles.map((m) => `<span class="chip">${escapeHtml(m)}</span>`).join("")}</div>` : "";
+    const exercises = w.kind === "strength" && w.exercises?.length
+      ? `<ul class="ex-list">${w.exercises.map((x) => {
+          const sr = x.sets && x.reps ? `${x.sets}×${x.reps}` : x.sets ? `${x.sets} sets` : x.reps ? `${x.reps} reps` : "";
+          const wt = x.weightKg ? ` @ ${fmt(kgToDisp(x.weightKg))} ${wUnit()}` : "";
+          return `<li>${escapeHtml(x.name || "Exercise")}${sr ? ` — ${sr}` : ""}${wt}</li>`;
+        }).join("")}</ul>` : "";
+
+    return `
+      <li class="entry">
+        <div>
+          <div class="title">${escapeHtml(workoutTitle(w))}<span class="tag">${WORKOUT_KINDS[w.kind]}</span></div>
+          ${parts.length ? `<div class="detail">${parts.join(" · ")}</div>` : ""}
+          ${chips}${exercises}
+          ${w.notes ? `<div class="notes">${escapeHtml(w.notes)}</div>` : ""}
+        </div>
+        <div class="entry-actions">
+          <button class="icon-btn small" data-edit="${w.id}" title="Edit" aria-label="Edit">✎</button>
+          <button class="icon-btn small" data-delete="${w.id}" title="Delete" aria-label="Delete">✕</button>
+        </div>
+      </li>`;
+  }).join("");
+}
+
+// ---- Workout dialog ----
+const workoutDialog = $("#workoutDialog");
+const workoutForm = $("#workoutForm");
+let editingWorkoutId = null;
+
+// Muscle-group dropdown
+const msRoot = $("#muscleSelect");
+const msPanel = msRoot.querySelector(".ms-panel");
+const msValue = msRoot.querySelector(".ms-value");
+msPanel.innerHTML = MUSCLE_GROUPS.map((g) =>
+  `<label><input type="checkbox" value="${escapeHtml(g)}"> ${escapeHtml(g)}</label>`).join("");
+
+function selectedMuscles() {
+  return Array.from(msPanel.querySelectorAll("input:checked")).map((i) => i.value);
+}
+function setSelectedMuscles(list) {
+  msPanel.querySelectorAll("input").forEach((i) => (i.checked = list.includes(i.value)));
+  updateMuscleLabel();
+}
+function updateMuscleLabel() {
+  const sel = selectedMuscles();
+  msValue.textContent = sel.length ? sel.join(", ") : "Select muscle groups";
+}
+msRoot.querySelector(".ms-toggle").addEventListener("click", () => { msPanel.hidden = !msPanel.hidden; });
+msPanel.addEventListener("change", updateMuscleLabel);
+document.addEventListener("click", (ev) => {
+  if (!msRoot.contains(ev.target)) msPanel.hidden = true;
+});
+
+// Exercise rows
+function addExerciseRow(x = {}) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `
+    <td><input data-f="name" type="text" placeholder="e.g. Bench press" value="${escapeHtml(x.name || "")}"></td>
+    <td><input data-f="sets" type="number" min="0" step="1" value="${x.sets ?? ""}"></td>
+    <td><input data-f="reps" type="number" min="0" step="1" value="${x.reps ?? ""}"></td>
+    <td><input data-f="weight" type="number" min="0" step="any" value="${x.weightKg ? fmt(kgToDisp(x.weightKg)).replace(/,/g, "") : ""}"></td>
+    <td><button type="button" class="icon-btn small" title="Remove" aria-label="Remove exercise">✕</button></td>`;
+  tr.querySelector("button").addEventListener("click", () => tr.remove());
+  $("#exerciseRows").appendChild(tr);
+}
+$("#addExercise").addEventListener("click", () => {
+  addExerciseRow();
+  $("#exerciseRows tr:last-child input").focus();
+});
+
+function readExercises() {
+  return Array.from($("#exerciseRows").querySelectorAll("tr")).map((tr) => {
+    const g = (f) => tr.querySelector(`[data-f="${f}"]`).value;
+    const w = num(g("weight"));
+    return {
+      name: g("name").trim(),
+      sets: num(g("sets")),
+      reps: num(g("reps")),
+      weightKg: w != null ? dispToKg(w) : null,
+    };
+  }).filter((x) => x.name || x.sets || x.reps || x.weightKg);
+}
+
+function updateKindSections() {
+  const kind = workoutForm.elements.kind.value;
+  $$("#workoutForm .kind-section").forEach((s) => (s.hidden = s.dataset.kind !== kind));
+  updatePaceHint();
+}
+
+function formDurationSec() {
+  const f = workoutForm.elements;
+  return (Number(f.dh.value) || 0) * 3600 + (Number(f.dm.value) || 0) * 60 + (Number(f.ds.value) || 0);
+}
+function updatePaceHint() {
+  const f = workoutForm.elements;
+  const dist = num(f.distance.value);
+  const text = f.kind.value === "cardio" && dist ? paceText(dispToKm(dist), formDurationSec()) : "";
+  $("#paceHint").textContent = text ? `Pace: ${text}` : "";
+  $("#paceHint").hidden = !text;
+}
+workoutForm.elements.kind.addEventListener("change", updateKindSections);
+workoutForm.addEventListener("input", (ev) => {
+  if (["distance", "dh", "dm", "ds"].includes(ev.target.name)) updatePaceHint();
+});
+
+function openWorkoutDialog(w) {
+  editingWorkoutId = w ? w.id : null;
+  $("#workoutTitle").textContent = w ? "Edit workout" : "Add workout";
+  workoutForm.reset();
+  const f = workoutForm.elements;
+  f.kind.value = w ? w.kind : "strength";
+  f.name.value = w?.name || "";
+  setSelectedMuscles(w?.muscles || []);
+  $("#exerciseRows").innerHTML = "";
+  (w?.exercises?.length ? w.exercises : [{}]).forEach(addExerciseRow);
+  f.activity.value = w?.activity || "Running";
+  f.distance.value = w?.distanceKm ? fmt(kmToDisp(w.distanceKm), 2).replace(/,/g, "") : "";
+  f.heartRate.value = w?.heartRate ?? "";
+  f.elevation.value = w?.elevationM ? Math.round(mToDisp(w.elevationM)) : "";
+  const sec = w?.durationSec || 0;
+  f.dh.value = sec ? Math.floor(sec / 3600) : "";
+  f.dm.value = sec ? Math.floor((sec % 3600) / 60) : "";
+  f.ds.value = sec ? sec % 60 : "";
+  f.caloriesBurned.value = w?.caloriesBurned ?? "";
+  f.notes.value = w?.notes || "";
+  msPanel.hidden = true;
+  updateKindSections();
+  workoutDialog.showModal();
+}
+
+$("#addWorkout").addEventListener("click", () => openWorkoutDialog(null));
+
+workoutForm.addEventListener("submit", () => {
+  const f = workoutForm.elements;
+  const kind = f.kind.value;
+  const data = {
+    kind,
+    name: f.name.value.trim(),
+    durationSec: formDurationSec(),
+    caloriesBurned: num(f.caloriesBurned.value),
+    notes: f.notes.value.trim(),
+  };
+  if (kind === "strength") {
+    data.muscles = selectedMuscles();
+    data.exercises = readExercises();
+  }
+  if (kind === "cardio") {
+    data.activity = f.activity.value;
+    const d = num(f.distance.value);
+    data.distanceKm = d != null ? dispToKm(d) : null;
+    data.heartRate = num(f.heartRate.value);
+    const e = num(f.elevation.value);
+    data.elevationM = e != null ? dispToM(e) : null;
+  }
+  commit({ t: "workout.put", date: currentDate, entry: { id: editingWorkoutId || newId(), ...data } });
+  render();
+});
+
+$("#workouts").addEventListener("click", (ev) => {
+  const editBtn = ev.target.closest("[data-edit]");
+  const delBtn = ev.target.closest("[data-delete]");
+  const list = workoutsFor(currentDate);
+  if (editBtn) {
+    openWorkoutDialog(list.find((w) => w.id === editBtn.dataset.edit));
+  } else if (delBtn) {
+    const w = list.find((x) => x.id === delBtn.dataset.delete);
+    if (w && confirm(`Delete "${workoutTitle(w)}"?`)) {
+      commit({ t: "workout.del", date: currentDate, id: w.id });
+      render();
+    }
+  }
+});
+
+// ======================================================================
+// WEIGHT
+// ======================================================================
+const weightForm = $("#weightForm");
+
+function sortedWeights() {
+  return Object.entries(state.weights)
+    .map(([date, kg]) => ({ date, kg }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function syncWeightFormForDate() {
+  const date = weightForm.elements.date.value;
+  const kg = state.weights[date];
+  weightForm.elements.weight.value = kg != null ? fmt(kgToDisp(kg)).replace(/,/g, "") : "";
+  $("#weightFormHint").textContent = kg != null
+    ? `Already logged for ${shortDate(date, true)} — saving will replace it.`
+    : "";
+}
+weightForm.elements.date.addEventListener("change", syncWeightFormForDate);
+
+weightForm.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const date = weightForm.elements.date.value;
+  const v = num(weightForm.elements.weight.value);
+  if (!date || v == null || v <= 0) return;
+  commit({ t: "weight.set", date, kg: dispToKg(v) });
+  render();
+});
+
+$("#rangeSeg").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-range]");
+  if (!b) return;
+  weightRange = b.dataset.range;
+  renderWeight();
+});
+
+const HISTORY_PREVIEW = 10;
+let showAllHistory = false;
+
+$("#weightHistory").addEventListener("click", (ev) => {
+  if (ev.target.closest("#toggleHistory")) {
+    showAllHistory = !showAllHistory;
+    renderWeight();
+    return;
+  }
+  const del = ev.target.closest("[data-delete-weight]");
+  if (!del) return;
+  const date = del.dataset.deleteWeight;
+  if (confirm(`Delete the weigh-in for ${shortDate(date, true)}?`)) {
+    commit({ t: "weight.del", date });
+    render();
+  }
+});
+
+function renderWeight() {
+  if (!weightForm.elements.date.value) weightForm.elements.date.value = todayKey();
+  syncWeightFormForDate();
+  $$("#rangeSeg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.range === weightRange)));
+
+  const all = sortedWeights();
+  let pts = all;
+  if (weightRange !== "all") {
+    const cutoff = shiftDay(todayKey(), -Number(weightRange));
+    pts = all.filter((p) => p.date >= cutoff);
+  }
+
+  // ---- Stats ----
+  const u = wUnit();
+  const goalKg = state.prefs.goalWeightKg;
+  const latest = all[all.length - 1];
+  const tiles = [];
+  tiles.push(`<div class="tile"><div class="label">Current</div>
+    <div class="value">${latest ? fmt(kgToDisp(latest.kg)) : "—"} <small>${u}</small></div>
+    <div class="sub">${latest ? shortDate(latest.date, true) : "No weigh-ins yet"}</div></div>`);
+  if (pts.length >= 2) {
+    const delta = kgToDisp(pts[pts.length - 1].kg) - kgToDisp(pts[0].kg);
+    tiles.push(`<div class="tile"><div class="label">Change (this range)</div>
+      <div class="value">${delta > 0 ? "+" : delta < 0 ? "−" : ""}${fmt(Math.abs(delta))} <small>${u}</small></div>
+      <div class="sub">since ${shortDate(pts[0].date)}</div></div>`);
+    const vals = pts.map((p) => kgToDisp(p.kg));
+    tiles.push(`<div class="tile"><div class="label">Low / high (${u})</div>
+      <div class="value">${fmt(Math.min(...vals))} <small>– ${fmt(Math.max(...vals))}</small></div></div>`);
+  }
+  if (goalKg && latest) {
+    const toGo = kgToDisp(latest.kg) - kgToDisp(goalKg);
+    tiles.push(`<div class="tile"><div class="label">Goal</div>
+      <div class="value">${fmt(kgToDisp(goalKg))} <small>${u}</small></div>
+      <div class="sub">${Math.abs(toGo) < 0.05 ? "Goal reached!" : `${fmt(Math.abs(toGo))} ${u} to ${toGo > 0 ? "lose" : "gain"}`}</div></div>`);
+  }
+  $("#weightStats").innerHTML = tiles.join("");
+
+  // ---- Chart ----
+  const hasChart = pts.length >= 2;
+  $("#chartWrap").hidden = !hasChart;
+  $("#emptyWeights").hidden = hasChart;
+  $("#emptyWeights").textContent = all.length >= 2
+    ? "Not enough weigh-ins in this range — try a longer range."
+    : "Log at least two weigh-ins to see a trend line.";
+  if (hasChart) drawWeightChart(pts, goalKg);
+
+  // ---- History (newest first) ----
+  const hist = [...all].reverse();
+  const shown = showAllHistory ? hist : hist.slice(0, HISTORY_PREVIEW);
+  const moreBtn = hist.length > HISTORY_PREVIEW
+    ? `<li class="more-row"><button class="link-btn" id="toggleHistory">${
+        showAllHistory ? "Show fewer" : `Show all ${hist.length} weigh-ins`}</button></li>` : "";
+  $("#weightHistory").innerHTML = (hist.length ? shown.map((p, i) => {
+    const prev = hist[i + 1];
+    const d = prev ? kgToDisp(p.kg) - kgToDisp(prev.kg) : null;
+    const dTxt = d == null ? "" : Math.abs(d) < 0.05 ? "no change" : `${d > 0 ? "+" : "−"}${fmt(Math.abs(d))} ${u}`;
+    return `
+      <li class="entry">
+        <div>
+          <div class="title">${fmt(kgToDisp(p.kg))} ${u}</div>
+          <div class="detail">${fromKey(p.date).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" })}${dTxt ? ` · ${dTxt}` : ""}</div>
+        </div>
+        <div class="entry-actions">
+          <button class="icon-btn small" data-delete-weight="${p.date}" title="Delete" aria-label="Delete">✕</button>
+        </div>
+      </li>`;
+  }).join("") : `<li class="muted">No weigh-ins logged yet.</li>`) + moreBtn;
+}
+
+function niceTicks(min, max, count = 5) {
+  const span = max - min || 1;
+  const raw = span / count;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map((s) => s * mag).find((s) => s >= raw);
+  const lo = Math.floor(min / step) * step;
+  const hi = Math.ceil(max / step) * step;
+  const ticks = [];
+  for (let v = lo; v <= hi + step / 2; v += step) ticks.push(+v.toFixed(6));
+  return ticks;
+}
+
+function drawWeightChart(pts, goalKg) {
+  const svg = $("#weightChart");
+  const tip = $("#chartTip");
+  const W = svg.clientWidth || 600, H = 260;
+  const m = { top: 12, right: 16, bottom: 26, left: 44 };
+  const iw = W - m.left - m.right, ih = H - m.top - m.bottom;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+
+  const data = pts.map((p) => ({ date: p.date, t: fromKey(p.date).getTime(), v: kgToDisp(p.kg) }));
+  const goal = goalKg ? kgToDisp(goalKg) : null;
+  let lo = Math.min(...data.map((d) => d.v)), hi = Math.max(...data.map((d) => d.v));
+  if (goal != null) { lo = Math.min(lo, goal); hi = Math.max(hi, goal); }
+  const pad = Math.max((hi - lo) * 0.1, 1);
+  const yt = niceTicks(lo - pad, hi + pad, 5);
+  const y0 = yt[0], y1 = yt[yt.length - 1];
+  const t0 = data[0].t, t1 = data[data.length - 1].t;
+  const x = (t) => m.left + ((t - t0) / (t1 - t0 || 1)) * iw;
+  const y = (v) => m.top + ih - ((v - y0) / (y1 - y0 || 1)) * ih;
+
+  // X ticks: ~5 evenly spaced dates
+  const xtN = Math.min(5, data.length);
+  const xt = Array.from({ length: xtN }, (_, i) => t0 + ((t1 - t0) * i) / Math.max(xtN - 1, 1));
+  const spanDays = (t1 - t0) / 86400000;
+  const xLabel = (t) => new Date(t).toLocaleDateString(undefined,
+    spanDays > 300 ? { month: "short", year: "2-digit" } : { month: "short", day: "numeric" });
+
+  const path = data.map((d, i) => `${i ? "L" : "M"}${x(d.t).toFixed(1)},${y(d.v).toFixed(1)}`).join("");
+  const showDots = data.length <= 60;
+
+  svg.innerHTML = `
+    <g class="grid">${yt.map((v) => `<line x1="${m.left}" x2="${W - m.right}" y1="${y(v)}" y2="${y(v)}"/>`).join("")}</g>
+    <g class="axis">
+      ${yt.map((v) => `<text x="${m.left - 8}" y="${y(v) + 4}" text-anchor="end">${fmt(v)}</text>`).join("")}
+      ${xt.map((t, i) => `<text x="${x(t)}" y="${H - 6}" text-anchor="${i === 0 ? "start" : i === xt.length - 1 ? "end" : "middle"}">${xLabel(t)}</text>`).join("")}
+    </g>
+    ${goal != null ? `<line class="goal" x1="${m.left}" x2="${W - m.right}" y1="${y(goal)}" y2="${y(goal)}"/>
+      <text class="goal-label" x="${W - m.right}" y="${y(goal) - 5}" text-anchor="end">Goal ${fmt(goal)} ${wUnit()}</text>` : ""}
+    <path class="line" d="${path}"/>
+    ${showDots ? data.map((d) => `<circle class="pt" cx="${x(d.t)}" cy="${y(d.v)}" r="4"/>`).join("") : ""}
+    <line class="cross" id="cross" y1="${m.top}" y2="${m.top + ih}" visibility="hidden"/>
+    <circle class="hover-pt" id="hoverPt" r="5" visibility="hidden"/>
+    <rect id="hit" x="${m.left - 10}" y="0" width="${iw + 20}" height="${H}" fill="transparent"/>
+  `;
+
+  const cross = svg.querySelector("#cross");
+  const hoverPt = svg.querySelector("#hoverPt");
+  const hit = svg.querySelector("#hit");
+
+  const showAt = (clientX) => {
+    const rect = svg.getBoundingClientRect();
+    const px = ((clientX - rect.left) / rect.width) * W;
+    let best = data[0];
+    for (const d of data) if (Math.abs(x(d.t) - px) < Math.abs(x(best.t) - px)) best = d;
+    const cx = x(best.t), cy = y(best.v);
+    cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.setAttribute("visibility", "visible");
+    hoverPt.setAttribute("cx", cx); hoverPt.setAttribute("cy", cy); hoverPt.setAttribute("visibility", "visible");
+    const i = data.indexOf(best);
+    const prev = data[i - 1];
+    const diff = prev ? best.v - prev.v : null;
+    tip.innerHTML = `<b>${fmt(best.v)} ${wUnit()}</b><br>${shortDate(best.date, true)}${
+      diff != null && Math.abs(diff) >= 0.05 ? ` · ${diff > 0 ? "+" : "−"}${fmt(Math.abs(diff))}` : ""}`;
+    tip.hidden = false;
+    const scale = rect.width / W;
+    const left = Math.min(Math.max(cx * scale, 60), rect.width - 60);
+    tip.style.left = `${left}px`;
+    tip.style.top = `${cy * scale - 12}px`;
+  };
+  const hide = () => {
+    cross.setAttribute("visibility", "hidden");
+    hoverPt.setAttribute("visibility", "hidden");
+    tip.hidden = true;
+  };
+  hit.addEventListener("pointermove", (e) => showAt(e.clientX));
+  hit.addEventListener("pointerdown", (e) => showAt(e.clientX));
+  hit.addEventListener("pointerleave", hide);
+}
+
+// ======================================================================
+// STEPS
+// ======================================================================
+const stepsForm = $("#stepsForm");
+let stepsRange = "30";
+let showAllSteps = false;
+const fmtInt = (n) => Math.round(n).toLocaleString();
+
+function syncStepsFormForDate() {
+  const date = stepsForm.elements.date.value;
+  const v = state.steps[date];
+  stepsForm.elements.steps.value = v != null ? v : "";
+  $("#stepsFormHint").textContent = v != null
+    ? `Already logged for ${shortDate(date, true)}. Saving will replace it.`
+    : "";
+}
+stepsForm.elements.date.addEventListener("change", syncStepsFormForDate);
+
+stepsForm.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const date = stepsForm.elements.date.value;
+  const v = num(stepsForm.elements.steps.value);
+  if (!date || v == null || v < 0) return;
+  commit({ t: "steps.set", date, steps: Math.round(v) });
+  render();
+});
+
+$("#stepsRangeSeg").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-range]");
+  if (!b) return;
+  stepsRange = b.dataset.range;
+  renderSteps();
+});
+
+$("#stepsHistory").addEventListener("click", (ev) => {
+  if (ev.target.closest("#toggleStepsHistory")) {
+    showAllSteps = !showAllSteps;
+    renderSteps();
+    return;
+  }
+  const del = ev.target.closest("[data-delete-steps]");
+  if (!del) return;
+  const date = del.dataset.deleteSteps;
+  if (confirm(`Delete the step count for ${shortDate(date, true)}?`)) {
+    commit({ t: "steps.del", date });
+    render();
+  }
+});
+
+function renderSteps() {
+  if (!stepsForm.elements.date.value) stepsForm.elements.date.value = todayKey();
+  syncStepsFormForDate();
+  $$("#stepsRangeSeg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.range === stepsRange)));
+
+  const goal = Number(state.prefs.stepGoal) || 0;
+  const today = todayKey();
+
+  // ---- Today ----
+  const t = state.steps[today] || 0;
+  const pct = goal ? (t / goal) * 100 : 0;
+  const met = goal && t >= goal;
+  $("#stepsToday").innerHTML = `
+    <div class="macro">
+      <div class="macro-head">
+        <span class="name"><span class="big-num">${fmtInt(t)}</span> steps</span>
+        <span class="nums">${goal ? `${Math.round(pct)}% of ${fmtInt(goal)}${met ? " · Goal reached!" : ` · ${fmtInt(goal - t)} to go`}` : "No daily goal set"}</span>
+      </div>
+      <div class="bar" role="progressbar" aria-label="Steps today" aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100">
+        <div class="fill" style="width:${Math.min(pct, 100)}%; background-color:var(--accent)"></div>
+      </div>
+    </div>`;
+
+  // ---- Range: every calendar day from start to today ----
+  const n = Number(stepsRange);
+  const daysInRange = Array.from({ length: n }, (_, i) => shiftDay(today, i - n + 1));
+  const logged = daysInRange.filter((d) => state.steps[d] != null).map((d) => ({ date: d, v: state.steps[d] }));
+
+  // Streak: consecutive goal-met days ending today (or yesterday if today isn't logged/met yet)
+  let streak = 0;
+  if (goal) {
+    let d = (state.steps[today] || 0) >= goal ? today : shiftDay(today, -1);
+    while ((state.steps[d] || 0) >= goal) { streak++; d = shiftDay(d, -1); }
+  }
+
+  const tiles = [];
+  if (logged.length) {
+    const avg = logged.reduce((a, p) => a + p.v, 0) / logged.length;
+    const best = logged.reduce((a, p) => (p.v > a.v ? p : a));
+    tiles.push(`<div class="tile"><div class="label">Daily average</div>
+      <div class="value">${fmtInt(avg)}</div><div class="sub">${logged.length} day${logged.length === 1 ? "" : "s"} logged</div></div>`);
+    tiles.push(`<div class="tile"><div class="label">Best day</div>
+      <div class="value">${fmtInt(best.v)}</div><div class="sub">${shortDate(best.date)}</div></div>`);
+    if (goal) {
+      const hit = logged.filter((p) => p.v >= goal).length;
+      tiles.push(`<div class="tile"><div class="label">Goal met</div>
+        <div class="value">${hit} <small>of ${logged.length} days</small></div></div>`);
+    }
+  }
+  if (goal) {
+    tiles.push(`<div class="tile"><div class="label">Current streak</div>
+      <div class="value">${streak} <small>day${streak === 1 ? "" : "s"}</small></div></div>`);
+  }
+  $("#stepsStats").innerHTML = tiles.join("");
+
+  const hasChart = logged.length > 0;
+  $("#stepsChartWrap").hidden = !hasChart;
+  $("#emptySteps").hidden = hasChart;
+  if (hasChart) drawStepsChart(daysInRange, goal);
+
+  // ---- History (newest first) ----
+  const hist = Object.keys(state.steps).sort().reverse();
+  const shown = showAllSteps ? hist : hist.slice(0, HISTORY_PREVIEW);
+  const moreBtn = hist.length > HISTORY_PREVIEW
+    ? `<li class="more-row"><button class="link-btn" id="toggleStepsHistory">${
+        showAllSteps ? "Show fewer" : `Show all ${hist.length} days`}</button></li>` : "";
+  $("#stepsHistory").innerHTML = (hist.length ? shown.map((d) => {
+    const v = state.steps[d];
+    return `
+      <li class="entry">
+        <div>
+          <div class="title">${fmtInt(v)} steps${goal && v >= goal ? `<span class="tag">Goal met</span>` : ""}</div>
+          <div class="detail">${fromKey(d).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" })}</div>
+        </div>
+        <div class="entry-actions">
+          <button class="icon-btn small" data-delete-steps="${d}" title="Delete" aria-label="Delete">✕</button>
+        </div>
+      </li>`;
+  }).join("") : `<li class="muted">No steps logged yet.</li>`) + moreBtn;
+}
+
+function drawStepsChart(days, goal) {
+  const svg = $("#stepsChart");
+  const tip = $("#stepsTip");
+  const W = svg.clientWidth || 600, H = 240;
+  const m = { top: 14, right: 16, bottom: 26, left: 48 };
+  const iw = W - m.left - m.right, ih = H - m.top - m.bottom;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+
+  const data = days.map((d) => ({ date: d, v: state.steps[d] }));
+  const maxV = Math.max(goal || 0, ...data.map((d) => d.v || 0), 1000);
+  const yt = niceTicks(0, maxV * 1.08, 4).filter((v) => v >= 0);
+  const y1 = yt[yt.length - 1];
+  const y = (v) => m.top + ih - (v / y1) * ih;
+
+  const slot = iw / data.length;
+  const gap = Math.max(2, slot * 0.25);           // keep a visible gap between bars
+  const bw = Math.max(2, Math.min(slot - gap, 36));
+  const cx = (i) => m.left + slot * i + slot / 2;
+
+  // Rounded top corners only (bars stay anchored square on the baseline)
+  const barPath = (i, v) => {
+    const x0 = cx(i) - bw / 2, top = y(v), base = y(0);
+    const r = Math.min(4, bw / 2, base - top);
+    return `M${x0},${base}V${top + r}Q${x0},${top} ${x0 + r},${top}H${x0 + bw - r}Q${x0 + bw},${top} ${x0 + bw},${top + r}V${base}Z`;
+  };
+
+  // X labels: about 6, always including the last day
+  const every = data.length <= 7 ? 1 : Math.ceil(data.length / 6);
+  const xLabels = data.map((d, i) => ({ d, i })).filter(({ i }) => (data.length - 1 - i) % every === 0);
+  const fmtTick = (v) => (v >= 1000 ? `${fmt(v / 1000)}k` : String(v));
+
+  svg.innerHTML = `
+    <g class="grid">${yt.map((v) => `<line x1="${m.left}" x2="${W - m.right}" y1="${y(v)}" y2="${y(v)}"/>`).join("")}</g>
+    <g class="axis">
+      ${yt.map((v) => `<text x="${m.left - 8}" y="${y(v) + 4}" text-anchor="end">${fmtTick(v)}</text>`).join("")}
+      ${xLabels.map(({ d, i }) => `<text x="${cx(i)}" y="${H - 6}" text-anchor="middle">${
+        data.length <= 7 ? fromKey(d.date).toLocaleDateString(undefined, { weekday: "short" }) : shortDate(d.date)}</text>`).join("")}
+    </g>
+    <g>${data.map((d, i) => (d.v ? `<path class="step-bar" data-i="${i}" d="${barPath(i, d.v)}"/>` : "")).join("")}</g>
+    ${goal ? `<line class="goal" x1="${m.left}" x2="${W - m.right}" y1="${y(goal)}" y2="${y(goal)}"/>
+      <text class="goal-label" x="${W - m.right}" y="${y(goal) - 5}" text-anchor="end">Goal ${fmtInt(goal)}</text>` : ""}
+    <rect id="stepsHit" x="${m.left}" y="0" width="${iw}" height="${H}" fill="transparent"/>
+  `;
+
+  const bars = svg.querySelectorAll(".step-bar");
+  const hit = svg.querySelector("#stepsHit");
+  const showAt = (clientX) => {
+    const rect = svg.getBoundingClientRect();
+    const px = ((clientX - rect.left) / rect.width) * W;
+    const i = Math.min(data.length - 1, Math.max(0, Math.floor((px - m.left) / slot)));
+    const d = data[i];
+    bars.forEach((b) => b.classList.toggle("dim", Number(b.dataset.i) !== i));
+    tip.innerHTML = `<b>${d.v != null ? `${fmtInt(d.v)} steps` : "Not logged"}</b><br>${
+      fromKey(d.date).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}${
+      d.v != null && goal ? ` · ${Math.round((d.v / goal) * 100)}% of goal` : ""}`;
+    tip.hidden = false;
+    const scale = rect.width / W;
+    tip.style.left = `${Math.min(Math.max(cx(i) * scale, 70), rect.width - 70)}px`;
+    tip.style.top = `${y(Math.max(d.v || 0, 0)) * scale - 10}px`;
+  };
+  const hide = () => { bars.forEach((b) => b.classList.remove("dim")); tip.hidden = true; };
+  hit.addEventListener("pointermove", (e) => showAt(e.clientX));
+  hit.addEventListener("pointerdown", (e) => showAt(e.clientX));
+  hit.addEventListener("pointerleave", hide);
+}
+
+window.addEventListener("resize", () => {
+  if (currentPage === "weight") renderWeight();
+  if (currentPage === "steps") renderSteps();
+});
+
+// ======================================================================
+// SETTINGS
+// ======================================================================
+const settingsDialog = $("#settingsDialog");
+const settingsForm = $("#settingsForm");
+
+function updateMacroCalsHint() {
+  const f = settingsForm.elements;
+  const fromMacros = (Number(f.protein.value) || 0) * 4 + (Number(f.carbs.value) || 0) * 4 + (Number(f.fat.value) || 0) * 9;
+  $("#macroCals").textContent = `Your macro targets add up to about ${fmt(fromMacros, 0)} kcal (4 kcal/g protein & carbs, 9 kcal/g fat).`;
+}
+
+let settingsWeightUnit = null; // unit the goal field is currently shown in
+$("#openSettings").addEventListener("click", () => {
+  const f = settingsForm.elements;
+  for (const m of MACROS) f[m.key].value = state.targets[m.key];
+  f.weightUnit.value = wUnit();
+  f.distUnit.value = dUnit();
+  settingsWeightUnit = wUnit();
+  showGoalInSettings(state.prefs.goalWeightKg);
+  f.stepGoal.value = state.prefs.stepGoal || "";
+  updateMacroCalsHint();
+  settingsDialog.showModal();
+});
+settingsForm.addEventListener("input", updateMacroCalsHint);
+
+// The goal field shows a rounded value; remember the exact kg behind it so that
+// switching units back and forth (without editing) doesn't drift the goal.
+let goalShown = { text: "", kg: null };
+function showGoalInSettings(kg) {
+  const u = settingsForm.elements.weightUnit.value;
+  const text = kg ? (Math.round((u === "lb" ? kg / KG_PER_LB : kg) * 10) / 10).toString() : "";
+  settingsForm.elements.goalWeight.value = text;
+  goalShown = { text, kg: kg || null };
+}
+function goalKgFromSettings() {
+  const f = settingsForm.elements;
+  if (f.goalWeight.value === goalShown.text) return goalShown.kg; // untouched
+  const v = num(f.goalWeight.value);
+  if (v == null || v <= 0) return null;
+  return settingsWeightUnit === "lb" ? v * KG_PER_LB : v;
+}
+
+settingsForm.elements.weightUnit.addEventListener("change", () => {
+  const kg = goalKgFromSettings();       // interpreted in the previous unit
+  settingsWeightUnit = settingsForm.elements.weightUnit.value;
+  showGoalInSettings(kg);                // redisplayed in the new unit
+});
+
+settingsForm.addEventListener("submit", () => {
+  const f = settingsForm.elements;
+  const targets = {};
+  for (const m of MACROS) targets[m.key] = Number(f[m.key].value) || 0;
+  commit({
+    t: "settings",
+    targets,
+    prefs: {
+      goalWeightKg: goalKgFromSettings(),
+      stepGoal: Math.max(0, Math.round(Number(f.stepGoal.value) || 0)),
+      weightUnit: f.weightUnit.value,
+      distUnit: f.distUnit.value,
+    },
+  });
+  render();
+});
+
+// ======================================================================
+// Shared wiring
+// ======================================================================
+document.querySelectorAll("[data-close]").forEach((btn) =>
+  btn.addEventListener("click", () => btn.closest("dialog").close()));
+
+$("#prevDay").addEventListener("click", () => { currentDate = shiftDay(currentDate, -1); render(); });
+$("#nextDay").addEventListener("click", () => { currentDate = shiftDay(currentDate, 1); render(); });
+$("#goToday").addEventListener("click", () => { currentDate = todayKey(); render(); });
+
+// ======================================================================
+// Backup: export / import
+// ======================================================================
+function exportData() {
+  const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `fitness-tracker-backup-${todayKey()}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$("#importFile").addEventListener("change", async (ev) => {
+  const file = ev.target.files[0];
+  ev.target.value = "";
+  if (file) importText(await file.text());
+});
+
+function importText(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || !("targets" in parsed || "days" in parsed || "weights" in parsed || "steps" in parsed)) throw 0;
+  } catch {
+    alert("That file doesn't look like a Fitness Tracker backup.");
+    return;
+  }
+  const n = (o) => Object.keys(o || {}).length;
+  const msg = `Import this backup?\n\n${n(parsed.days)} days of meals, ${n(parsed.workouts)} days of workouts, ${n(parsed.weights)} weigh-ins, ${n(parsed.steps)} days of steps.\n\nThis REPLACES everything currently in the app, on all your devices.`;
+  if (!confirm(msg)) return;
+  commit({ t: "replace", data: normalizeState(parsed) });
+  if (settingsDialog.open) settingsDialog.close();
+  render();
+}
+
+$("#exportBtn").addEventListener("click", exportData);
+$("#importBtn").addEventListener("click", () => $("#importFile").click());
+
+// ======================================================================
+// Sign-in
+// ======================================================================
+function showScreen(which) {
+  $("#authScreen").hidden = which !== "auth";
+  $("#setupScreen").hidden = which !== "setup";
+  $("#appShell").hidden = which !== "app";
+}
+
+function startSession(user) {
+  sync.userId = user.id;
+  sync.email = user.email || "";
+  localStorage.setItem(LAST_USER_KEY, JSON.stringify({ id: sync.userId, email: sync.email }));
+  loadCache(sync.userId);
+  replaceState(applyOps(sync.base, sync.pending));
+  $("#accountEmail").textContent = sync.email;
+  showScreen("app");
+  showPage(location.hash.slice(1));
+  updateSyncStatus();
+  scheduleSync(0);
+}
+
+$("#authForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const msg = $("#authMsg");
+  const btn = f.submit;
+  msg.textContent = "";
+  btn.disabled = true;
+  btn.textContent = "Signing in…";
+  try {
+    const { data, error } = await sb.auth.signInWithPassword({
+      email: f.email.value.trim(),
+      password: f.password.value,
+    });
+    if (error) throw error;
+    f.password.value = "";
+    startSession(data.user);
+  } catch (err) {
+    const m = err.message || "";
+    msg.textContent = /invalid/i.test(m) ? "Wrong email or password."
+      : !navigator.onLine ? "You're offline. Connect to the internet to sign in."
+      : /fetch|network/i.test(m) ? "Couldn't reach the database. Check your internet connection (or the settings in config.js)."
+      : m || "Couldn't sign in.";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Sign in";
+  }
+});
+
+$("#signOutBtn").addEventListener("click", async () => {
+  const n = sync.pending.length;
+  if (n && !confirm(`${n} change${n === 1 ? " hasn't" : "s haven't"} synced yet and will be lost if you sign out now. Sign out anyway?`)) return;
+  if (!n && !confirm("Sign out of Fitness Tracker on this device?")) return;
+  localStorage.removeItem(cacheKey(sync.userId));
+  localStorage.removeItem(LAST_USER_KEY);
+  try { await sb?.auth.signOut(); } catch { /* offline: local sign-out still happens */ }
+  location.reload();
+});
+
+// ======================================================================
+// Startup
+// ======================================================================
+async function init() {
+  window.addEventListener("hashchange", () => showPage(location.hash.slice(1)));
+
+  // Test harness hook: run against an in-memory server without signing in.
+  if (window.__testRemote && window.__testUser) { startSession(window.__testUser); return; }
+
+  const cfg = window.APP_CONFIG || {};
+  const configured = cfg.supabaseUrl && cfg.supabaseKey && !/YOUR_/.test(cfg.supabaseUrl + cfg.supabaseKey);
+  if (!configured || !window.supabase) { showScreen("setup"); return; }
+
+  sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseKey, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false },
+  });
+
+  let session = null;
+  try { session = (await sb.auth.getSession()).data.session; } catch { /* offline */ }
+
+  if (session) {
+    startSession(session.user);
+  } else {
+    // Offline with an expired login: keep working from this device's copy;
+    // changes sync after the next sign-in.
+    let last = null;
+    try { last = JSON.parse(localStorage.getItem(LAST_USER_KEY)); } catch { /* none */ }
+    if (last && !navigator.onLine) startSession(last);
+    else showScreen("auth");
+  }
+
+  sb.auth.onAuthStateChange((event) => {
+    if (event === "SIGNED_OUT" && sync.userId && navigator.onLine) location.reload();
+  });
+}
+
+if ("serviceWorker" in navigator && window.isSecureContext && location.protocol !== "file:") {
+  navigator.serviceWorker.register("sw.js").catch((e) => console.warn("Service worker:", e));
+}
+
+init();

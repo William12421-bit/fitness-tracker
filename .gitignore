@@ -1,0 +1,9 @@
+# Personal data and the old local-only desktop app: never publish these
+data.json
+data.json.tmp
+backups/
+*.pyw
+icon.ico
+*.lnk
+__pycache__/
+.playwright-mcp/
