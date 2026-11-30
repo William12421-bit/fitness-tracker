@@ -281,13 +281,53 @@
   </dialog>
 
   <!-- ================= MEAL DIALOG ================= -->
-  <dialog id="entryDialog">
+  <dialog id="entryDialog" class="wide">
     <form id="entryForm" method="dialog">
       <h2 id="entryTitle">Add meal or snack</h2>
-      <button type="button" class="secondary scan-btn" id="scanBtn">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M3 5h2v14H3zm3 0h1v14H6zm2 0h2v14H8zm3 0h1v14h-1zm3 0h2v14h-2zm3 0h1v14h-1zm2 0h2v14h-2z"/></svg>
-        Scan barcode
-      </button>
+      <div class="grid-2">
+        <label>Name<input name="name" type="text" placeholder="e.g. Chicken &amp; rice"></label>
+        <label>Type
+          <select name="type">
+            <option>Breakfast</option>
+            <option>Lunch</option>
+            <option>Dinner</option>
+            <option>Snack</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="field">
+        <span class="field-label">Ingredients</span>
+        <ul class="list ing-list" id="ingList"></ul>
+        <p class="muted small" id="ingEmpty">Optional: add ingredients and the totals add up for you.</p>
+        <div class="ing-actions">
+          <button type="button" class="secondary small-btn" id="scanBtn"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3 5h2v14H3zm3 0h1v14H6zm2 0h2v14H8zm3 0h1v14h-1zm3 0h2v14h-2zm3 0h1v14h-1zm2 0h2v14h-2z"/></svg> Scan</button>
+          <button type="button" class="secondary small-btn" id="ingFromFoods">My foods</button>
+          <button type="button" class="secondary small-btn" id="ingAdd">+ Add manually</button>
+        </div>
+      </div>
+
+      <div class="field" id="mealTotals">
+        <span class="field-label">Total <span class="muted small" id="totalsNote"></span></span>
+        <div class="grid-2">
+          <label>Calories (kcal)<input name="calories" type="number" min="0" step="any" value="0"></label>
+          <label>Protein (g)<input name="protein" type="number" min="0" step="any" value="0"></label>
+          <label>Fat (g)<input name="fat" type="number" min="0" step="any" value="0"></label>
+          <label>Carbs (g)<input name="carbs" type="number" min="0" step="any" value="0"></label>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="button" class="secondary" data-close>Cancel</button>
+        <button type="submit" class="primary">Save meal</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ================= INGREDIENT DIALOG ================= -->
+  <dialog id="ingDialog">
+    <form id="ingForm" method="dialog">
+      <h2 id="ingTitle">Add ingredient</h2>
+      <button type="button" class="secondary scan-btn" id="ingScanBtn"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3 5h2v14H3zm3 0h1v14H6zm2 0h2v14H8zm3 0h1v14h-1zm3 0h2v14h-2zm3 0h1v14h-1zm2 0h2v14h-2z"/></svg> Scan barcode</button>
       <div class="linked-food" id="linkedFood" hidden>
         <div class="linked-food-info">
           <b id="linkedFoodName"></b>
@@ -297,28 +337,20 @@
           <label class="inline">Servings <input name="servings" type="number" min="0" step="0.25" value="1"></label>
           <span>
             <button type="button" class="link-btn" id="editLinkedFood">Edit food</button>
-            <button type="button" class="link-btn" id="unlinkFood">Remove</button>
+            <button type="button" class="link-btn" id="unlinkFood">Unlink</button>
           </span>
         </div>
       </div>
-      <label>Name<input name="name" type="text" placeholder="e.g. Chicken &amp; rice" required></label>
-      <label>Type
-        <select name="type">
-          <option>Breakfast</option>
-          <option>Lunch</option>
-          <option>Dinner</option>
-          <option>Snack</option>
-        </select>
-      </label>
+      <label>Name<input name="name" type="text" required placeholder="e.g. Chicken breast"></label>
       <div class="grid-2">
-        <label>Calories (kcal)<input name="calories" type="number" min="0" step="any" value="0"></label>
-        <label>Protein (g)<input name="protein" type="number" min="0" step="any" value="0"></label>
-        <label>Fat (g)<input name="fat" type="number" min="0" step="any" value="0"></label>
-        <label>Carbs (g)<input name="carbs" type="number" min="0" step="any" value="0"></label>
+        <label>Calories (kcal)<input name="calories" type="number" min="0" step="any" required></label>
+        <label>Protein (g)<input name="protein" type="number" min="0" step="any"></label>
+        <label>Fat (g)<input name="fat" type="number" min="0" step="any"></label>
+        <label>Carbs (g)<input name="carbs" type="number" min="0" step="any"></label>
       </div>
       <div class="actions">
         <button type="button" class="secondary" data-close>Cancel</button>
-        <button type="submit" class="primary">Save</button>
+        <button type="submit" class="primary" id="ingSubmit">Add</button>
       </div>
     </form>
   </dialog>
@@ -365,7 +397,7 @@
   <!-- ================= MY FOODS ================= -->
   <dialog id="myFoodsDialog" class="wide">
     <div class="card-head">
-      <h2>My foods</h2>
+      <h2 id="myFoodsTitle">My foods</h2>
       <button type="button" class="secondary small-btn" id="scanNewFood">Scan to add</button>
     </div>
     <input id="foodSearch" class="food-search" type="search" placeholder="Search by name or barcode">

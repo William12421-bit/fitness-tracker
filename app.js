@@ -28,7 +28,7 @@ const WORKOUT_KINDS = {
 const DEFAULT_TARGETS = { calories: 2200, protein: 150, fat: 70, carbs: 240 };
 const DEFAULT_PREFS = { weightUnit: "lb", distUnit: "mi", goalWeightKg: null, stepGoal: 10000 };
 const STORAGE_KEY = "macroTracker.v1";
-const APP_VERSION = "1.3"; // bump with each release (and CACHE in sw.js)
+const APP_VERSION = "1.4"; // bump with each release (and CACHE in sw.js)
 
 const KG_PER_LB = 0.45359237;
 const KM_PER_MI = 1.609344;
@@ -545,6 +545,8 @@ function mealListHtml(list) {
     <li class="entry">
       <div>
         <div class="title">${escapeHtml(e.name)}<span class="tag">${escapeHtml(e.type)}</span></div>
+        ${e.items?.length ? `<div class="detail ing-summary">${e.items.map((i) =>
+          escapeHtml(i.name) + (i.food ? ` ×${fmt(i.food.servings, 2)}` : "")).join(", ")}</div>` : ""}
         <div class="macros">
           <b>${fmt(e.calories)}</b> kcal ·
           P <b>${fmt(e.protein)}</b>g ·
@@ -579,21 +581,79 @@ function openMealDialog(entry, opts = {}) {
   f.name.value = entry ? entry.name : "";
   f.type.value = entry ? entry.type : guessMealType();
   for (const m of MACROS) f[m.key].value = entry ? entry[m.key] : 0;
-  mealFood = entry?.food && state.foods[entry.food.barcode] ? { ...entry.food } : null;
-  showLinkedFood(false);
+  if (entry?.items?.length) mealItems = clone(entry.items);
+  else if (entry?.food) {
+    // Meal logged from one scanned food (before ingredients existed): treat it as one ingredient.
+    mealItems = [{ id: newId(), name: entry.name, food: { ...entry.food },
+      ...Object.fromEntries(MACROS.map((m) => [m.key, entry[m.key]])) }];
+  } else mealItems = [];
+  renderMealItems();
   entryDialog.showModal();
-  if (opts.food) linkFoodToMeal(opts.food);
-  else if (!opts.scan && !isTouch()) f.name.focus();
-  if (opts.scan) startMealScan();
+  if (opts.food) openIngredientDialog(null, { barcode: opts.food });
+  else if (opts.scan) startIngredientScan();
+  else if (!isTouch()) f.name.focus();
 }
 
 $("#addEntry").addEventListener("click", () => openMealDialog(null));
 
+// ---- Ingredients in the open meal form ----
+let mealItems = [];
+
+function mealAutoName() {
+  const n = mealItems.map((i) => i.name).filter(Boolean);
+  if (!n.length) return "";
+  if (n.length === 1) return n[0];
+  if (n.length === 2) return `${n[0]} & ${n[1]}`;
+  return `${n[0]}, ${n[1]} + ${n.length - 2} more`;
+}
+
+function renderMealItems() {
+  const f = entryForm.elements;
+  $("#ingList").innerHTML = mealItems.map((i, idx) => `
+    <li class="entry ing-row">
+      <div>
+        <div class="title">${escapeHtml(i.name)}${i.food ? ` <span class="muted small">×${fmt(i.food.servings, 2)}</span>` : ""}</div>
+        <div class="detail"><b>${fmt(i.calories)}</b> kcal · P ${fmt(i.protein)}g · F ${fmt(i.fat)}g · C ${fmt(i.carbs)}g</div>
+      </div>
+      <div class="entry-actions">
+        <button type="button" class="icon-btn small" data-ing-edit="${idx}" title="Edit" aria-label="Edit ingredient">✎</button>
+        <button type="button" class="icon-btn small" data-ing-del="${idx}" title="Remove" aria-label="Remove ingredient">✕</button>
+      </div>
+    </li>`).join("");
+  $("#ingEmpty").hidden = mealItems.length > 0;
+  const has = mealItems.length > 0;
+  for (const m of MACROS) {
+    f[m.key].readOnly = has;
+    if (has) f[m.key].value = round1(mealItems.reduce((a, i) => a + (Number(i[m.key]) || 0), 0));
+  }
+  $("#mealTotals").classList.toggle("computed", has);
+  $("#totalsNote").textContent = has
+    ? `added up from ${mealItems.length} ingredient${mealItems.length === 1 ? "" : "s"}`
+    : "type the totals, or add ingredients above";
+  f.name.placeholder = mealAutoName() || "e.g. Chicken & rice";
+}
+
+$("#ingList").addEventListener("click", (ev) => {
+  const edit = ev.target.closest("[data-ing-edit]");
+  const del = ev.target.closest("[data-ing-del]");
+  if (edit) openIngredientDialog(Number(edit.dataset.ingEdit));
+  if (del) { mealItems.splice(Number(del.dataset.ingDel), 1); renderMealItems(); }
+});
+$("#ingAdd").addEventListener("click", () => openIngredientDialog(null));
+$("#scanBtn").addEventListener("click", startIngredientScan);
+$("#ingFromFoods").addEventListener("click", () => openMyFoods(true));
+
 entryForm.addEventListener("submit", () => {
   const f = entryForm.elements;
-  const data = { name: f.name.value.trim() || "Untitled", type: f.type.value };
-  for (const m of MACROS) data[m.key] = Math.max(0, Number(f[m.key].value) || 0);
-  data.food = mealFood ? { barcode: mealFood.barcode, servings: mealFood.servings } : null;
+  const data = { name: f.name.value.trim() || mealAutoName() || "Untitled", type: f.type.value };
+  if (mealItems.length) {
+    data.items = clone(mealItems);
+    for (const m of MACROS) data[m.key] = round1(mealItems.reduce((a, i) => a + (Number(i[m.key]) || 0), 0));
+  } else {
+    data.items = null;
+    for (const m of MACROS) data[m.key] = Math.max(0, Number(f[m.key].value) || 0);
+  }
+  data.food = null; // replaced by items
   const existing = editingMealId && mealsFor(currentDate).find((e) => e.id === editingMealId);
   commit({ t: "meal.put", date: currentDate, entry: existing ? { ...existing, ...data } : { id: newId(), ...data } });
   render();
@@ -622,7 +682,6 @@ $("#entries").addEventListener("click", (ev) => {
 // the food never change meals you already logged.
 const ZXING_URL = "https://cdn.jsdelivr.net/npm/@zxing/browser@0.2.1/umd/zxing-browser.min.js";
 const isTouch = () => matchMedia("(pointer: coarse)").matches;
-let mealFood = null; // { barcode, servings } linked to the open meal form
 
 // Store barcodes in one form: digits only, 12-digit UPC-A as 13-digit EAN.
 function normalizeBarcode(raw) {
@@ -632,49 +691,93 @@ function normalizeBarcode(raw) {
 }
 const round1 = (n) => Math.round(n * 10) / 10;
 
-// ---- Meal form <-> food ----
-function showLinkedFood(focusServings) {
-  const box = $("#linkedFood");
-  const food = mealFood && state.foods[mealFood.barcode];
-  box.hidden = !food;
+// ---- Ingredient dialog (one item of a meal, optionally linked to a saved food) ----
+const ingDialog = $("#ingDialog");
+const ingForm = $("#ingForm");
+let ingCtx = null; // { index: number|null, food: {barcode, servings}|null }
+
+function openIngredientDialog(index, link = null) {
+  const item = index != null ? mealItems[index] : null;
+  ingCtx = {
+    index,
+    food: link ? { barcode: link.barcode, servings: link.servings ?? 1 }
+      : item?.food && state.foods[item.food.barcode] ? { ...item.food } : null,
+  };
+  const f = ingForm.elements;
+  $("#ingTitle").textContent = item ? "Edit ingredient" : "Add ingredient";
+  $("#ingSubmit").textContent = item ? "Save" : "Add";
+  f.name.value = item?.name || "";
+  for (const m of MACROS) f[m.key].value = item ? item[m.key] : "";
+  showLinkedFood();
+  if (link) { f.name.value = state.foods[link.barcode]?.name || f.name.value; applyServings(); }
+  ingDialog.showModal();
+  if (isTouch()) return;
+  if (ingCtx.food) f.servings.select(); else f.name.focus();
+}
+
+function showLinkedFood() {
+  const food = ingCtx?.food && state.foods[ingCtx.food.barcode];
+  $("#linkedFood").hidden = !food;
+  $("#ingScanBtn").hidden = !!food;
   if (!food) return;
   $("#linkedFoodName").textContent = food.name;
   $("#linkedFoodServing").textContent = food.servingLabel ? `per ${food.servingLabel}: ` : "per serving: ";
   $("#linkedFoodMacros").textContent =
     `${fmt(food.calories)} kcal · P ${fmt(food.protein)}g · F ${fmt(food.fat)}g · C ${fmt(food.carbs)}g`;
-  entryForm.elements.servings.value = mealFood.servings;
-  if (focusServings && !isTouch()) entryForm.elements.servings.select();
+  ingForm.elements.servings.value = ingCtx.food.servings;
 }
 
 function applyServings() {
-  const food = mealFood && state.foods[mealFood.barcode];
+  const food = ingCtx?.food && state.foods[ingCtx.food.barcode];
   if (!food) return;
-  const n = Math.max(0, Number(entryForm.elements.servings.value) || 0);
-  mealFood.servings = n;
-  for (const m of MACROS) entryForm.elements[m.key].value = round1((Number(food[m.key]) || 0) * n);
+  const n = Math.max(0, Number(ingForm.elements.servings.value) || 0);
+  ingCtx.food.servings = n;
+  for (const m of MACROS) ingForm.elements[m.key].value = round1((Number(food[m.key]) || 0) * n);
 }
 
-function linkFoodToMeal(barcode) {
-  const food = state.foods[barcode];
-  if (!food) return;
-  mealFood = { barcode, servings: 1 };
-  entryForm.elements.name.value = food.name;
-  showLinkedFood(true);
-  applyServings();
-}
-
-entryForm.elements.servings.addEventListener("input", applyServings);
-$("#unlinkFood").addEventListener("click", () => { mealFood = null; showLinkedFood(false); });
+ingForm.elements.servings.addEventListener("input", applyServings);
+$("#unlinkFood").addEventListener("click", () => { ingCtx.food = null; showLinkedFood(); });
 $("#editLinkedFood").addEventListener("click", () => {
-  const food = mealFood && state.foods[mealFood.barcode];
-  if (food) openFoodDialog(food, { isNew: false, onSave: () => { showLinkedFood(false); applyServings(); } });
+  const food = ingCtx?.food && state.foods[ingCtx.food.barcode];
+  if (food) openFoodDialog(food, { isNew: false, onSave: (saved) => {
+    ingForm.elements.name.value = saved.name;
+    showLinkedFood();
+    applyServings();
+  } });
 });
-$("#scanBtn").addEventListener("click", startMealScan);
-
-function startMealScan() {
+// Scan from inside the ingredient form: link this ingredient to the scanned food.
+$("#ingScanBtn").addEventListener("click", () => {
   openScanner((code) => {
-    if (state.foods[code]) linkFoodToMeal(code);
-    else openFoodDialog({ barcode: code }, { isNew: true, onSave: (food) => linkFoodToMeal(food.barcode) });
+    const link = (barcode) => {
+      ingCtx.food = { barcode, servings: 1 };
+      ingForm.elements.name.value = state.foods[barcode].name;
+      showLinkedFood();
+      applyServings();
+    };
+    if (state.foods[code]) link(code);
+    else openFoodDialog({ barcode: code }, { isNew: true, onSave: (food) => link(food.barcode) });
+  });
+});
+
+ingForm.addEventListener("submit", () => {
+  const f = ingForm.elements;
+  const prev = ingCtx.index != null ? mealItems[ingCtx.index] : null;
+  const item = {
+    id: prev?.id || newId(),
+    name: f.name.value.trim() || "Ingredient",
+    food: ingCtx.food ? { ...ingCtx.food } : null,
+  };
+  for (const m of MACROS) item[m.key] = Math.max(0, round1(Number(f[m.key].value) || 0));
+  if (prev) mealItems[ingCtx.index] = item; else mealItems.push(item);
+  ingCtx = null;
+  renderMealItems();
+});
+
+// Scan from the meal form: each scan adds an ingredient.
+function startIngredientScan() {
+  openScanner((code) => {
+    if (state.foods[code]) openIngredientDialog(null, { barcode: code });
+    else openFoodDialog({ barcode: code }, { isNew: true, onSave: (food) => openIngredientDialog(null, { barcode: food.barcode }) });
   });
 }
 
@@ -875,6 +978,15 @@ foodForm.addEventListener("submit", () => {
 
 // ---- My foods ----
 const myFoodsDialog = $("#myFoodsDialog");
+let myFoodsPick = false; // true when choosing an ingredient for the open meal
+
+function openMyFoods(pick = false) {
+  myFoodsPick = pick;
+  $("#myFoodsTitle").textContent = pick ? "Add from My foods" : "My foods";
+  $("#foodSearch").value = "";
+  renderMyFoods();
+  myFoodsDialog.showModal();
+}
 
 function renderMyFoods() {
   const q = $("#foodSearch").value.trim().toLowerCase();
@@ -885,7 +997,7 @@ function renderMyFoods() {
   $("#myFoodsEmpty").hidden = foods.length > 0;
   $("#myFoodsEmpty").textContent = total
     ? "No saved foods match your search."
-    : "No saved foods yet. Scan a barcode when adding a meal to save one.";
+    : "No saved foods yet. Scan a barcode when adding an ingredient to save one.";
   $("#myFoodsList").innerHTML = foods.map((x) => `
     <li class="entry">
       <div>
@@ -894,18 +1006,14 @@ function renderMyFoods() {
         <div class="detail barcode-num">${escapeHtml(x.barcode)}</div>
       </div>
       <div class="entry-actions">
-        <button class="primary small-btn" data-food-log="${escapeHtml(x.barcode)}">Log</button>
+        <button class="primary small-btn" data-food-log="${escapeHtml(x.barcode)}">${myFoodsPick ? "Add" : "Log"}</button>
         <button class="icon-btn small" data-food-edit="${escapeHtml(x.barcode)}" title="Edit" aria-label="Edit">✎</button>
         <button class="icon-btn small" data-food-del="${escapeHtml(x.barcode)}" title="Delete" aria-label="Delete">✕</button>
       </div>
     </li>`).join("");
 }
 
-$("#openMyFoods").addEventListener("click", () => {
-  $("#foodSearch").value = "";
-  renderMyFoods();
-  myFoodsDialog.showModal();
-});
+$("#openMyFoods").addEventListener("click", () => openMyFoods(false));
 $("#foodSearch").addEventListener("input", renderMyFoods);
 $("#myFoodsList").addEventListener("click", (ev) => {
   const log = ev.target.closest("[data-food-log]");
@@ -913,7 +1021,8 @@ $("#myFoodsList").addEventListener("click", (ev) => {
   const del = ev.target.closest("[data-food-del]");
   if (log) {
     myFoodsDialog.close();
-    openMealDialog(null, { food: log.dataset.foodLog });
+    if (myFoodsPick) openIngredientDialog(null, { barcode: log.dataset.foodLog });
+    else openMealDialog(null, { food: log.dataset.foodLog });
   } else if (edit) {
     const food = state.foods[edit.dataset.foodEdit];
     if (food) openFoodDialog(food, { isNew: false });

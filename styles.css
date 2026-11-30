@@ -387,3 +387,12 @@ dialog input, dialog select, dialog textarea { min-width: 0; width: 100%; box-si
 dialog label.inline input { width: 70px; }
 .linked-food-row label.inline input { width: 80px; }
 dialog { overflow-x: hidden; }
+
+/* ================= Meal ingredients ================= */
+.ing-list { margin-bottom: 4px; }
+.ing-row { padding: 8px 0; }
+.ing-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.ing-actions .small-btn { display: inline-flex; align-items: center; gap: 6px; }
+#mealTotals.computed input { background: var(--track); color: var(--muted); }
+.ing-summary { margin-top: 2px; }
+#ingEmpty { margin: 2px 0 4px; }
